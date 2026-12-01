@@ -289,28 +289,41 @@ fn run_turn(
     // One live native session per conversation: a continuing request
     // writes only its delta into the pooled child; tool calls park inside
     // the child's `gray` MCP server until a later turn answers them.
-    let home = intent.account.as_ref().and_then(|p| p.home.as_deref());
-    let result = if isolated {
-        crate::live::run_isolated(&body, &intent.model, effort, crate::live::turn_cap(), home)
-    } else {
-        crate::live::run_turn(&body, &intent.model, effort, crate::live::turn_cap(), home)
+    let mut account = intent.account;
+    let mut attempts = 0usize;
+    let lines = loop {
+        let home = account.as_ref().and_then(|p| p.home.as_deref());
+        let result = if isolated {
+            crate::live::run_isolated(&body, &intent.model, effort, crate::live::turn_cap(), home)
+        } else {
+            crate::live::run_turn(&body, &intent.model, effort, crate::live::turn_cap(), home)
+        };
+        match result {
+            Ok(lines) => {
+                if let Some(p) = &account {
+                    crate::accounts::note_success(&p.label);
+                }
+                break lines;
+            }
+            Err(e) => {
+                let prev_label = account.as_ref().map(|p| p.label.clone());
+                if let Some(p) = &account {
+                    crate::accounts::note_failure(&p.label, &e);
+                }
+                let retryable = matches!(crate::chat::api_error(&e), Some((401 | 429, _)));
+                if retryable && attempts < 3 && prev_label.is_some() {
+                    attempts += 1;
+                    if let Ok(Some(next)) = crate::accounts::pick()
+                        && Some(next.label.as_str()) != prev_label.as_deref()
+                    {
+                        account = Some(next);
+                        continue;
+                    }
+                }
+                return Err(e);
+            }
+        }
     };
-    // Account health rides the verdict: a served answer clears the slate,
-    // an account-scoped upstream failure (401/429) benches the account,
-    // request-scoped failures leave it alone.
-    match &result {
-        Ok(_) => {
-            if let Some(p) = &intent.account {
-                crate::accounts::note_success(&p.label);
-            }
-        }
-        Err(e) => {
-            if let Some(p) = &intent.account {
-                crate::accounts::note_failure(&p.label, e);
-            }
-        }
-    }
-    let lines = result?;
     // The fold's inventory is the advertised set, not the raw request:
     // `/claude tools` narrows what the model may call upstream.
     let policy = crate::settings::ToolPolicy::load();
