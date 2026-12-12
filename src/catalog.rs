@@ -273,7 +273,6 @@ pub fn native_model(model: &str) -> Result<String, String> {
     native_model_in(model, &current())
 }
 
-/// Every routable id: canonical ids plus a `[1m]` variant of each 1M route.
 pub fn all_ids_in(s: &Snapshot) -> Vec<String> {
     let mut out = Vec::new();
     for m in &s.models {

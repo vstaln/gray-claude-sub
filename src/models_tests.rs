@@ -208,14 +208,14 @@ fn catalog_lists_routes_with_windows_and_their_efforts() {
     let sonnet = got
         .models
         .iter()
-        .find(|m| m.id == "sonnet")
+        .find(|m| m.id == "claude-sonnet-9-9")
         .expect("sonnet in catalog");
     assert_eq!(sonnet.name, "Claude Sonnet 9.9");
     assert_eq!(sonnet.context_window, Some(1_000_000));
     let haiku = got
         .models
         .iter()
-        .find(|m| m.id == "haiku")
+        .find(|m| m.id == "claude-haiku-9-9")
         .expect("haiku in catalog");
     assert_eq!(haiku.context_window, Some(200_000));
     assert!(got.models.iter().any(|m| m.id == "claude-sonnet-9-9[1m]"));

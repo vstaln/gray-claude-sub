@@ -307,7 +307,6 @@ fn window_tokens(cell: &str) -> Option<u32> {
 fn legacy_ids(page: &str) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     for line in model_link_lines(page) {
-        // Each `](` opens a link target, which ends at the next `)`.
         for target in line.split("](").skip(1) {
             let url = target.split(')').next().unwrap_or_default();
             let slug = url
@@ -324,9 +323,6 @@ fn legacy_ids(page: &str) -> Vec<String> {
     ids
 }
 
-/// Lines that carry model links: the legacy line when the page still has
-/// one, plus every table row of the `All models` listing the page moved
-/// them to (one link per row, named after the model).
 fn model_link_lines(page: &str) -> Vec<&str> {
     let mut lines: Vec<&str> = page
         .lines()
