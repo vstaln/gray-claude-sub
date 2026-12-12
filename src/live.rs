@@ -656,8 +656,6 @@ fn argv(
     endpoint: &str,
     resume: Option<&ResumePoint>,
 ) -> Result<Vec<String>, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
-    let exe = installed_exe(&exe.to_string_lossy());
     let mut argv: Vec<String> = vec![
         "-p".into(),
         "--model".into(),
@@ -669,14 +667,6 @@ fn argv(
         "--verbose".into(),
         "--include-partial-messages".into(),
         "--replay-user-messages".into(),
-        // An empty --tools disables builtins AND masks MCP tools; the
-        // server-scoped pattern allows every `gray` tool and nothing
-        // else, and allowedTools pre-approves them — under dontAsk an
-        // unlisted tool is denied locally before it can park.
-        "--tools".into(),
-        "mcp__gray".into(),
-        "--allowedTools".into(),
-        "mcp__gray".into(),
         "--system-prompt".into(),
         system.to_string(),
         "--setting-sources".into(),
@@ -685,12 +675,21 @@ fn argv(
         "--disable-slash-commands".into(),
         "--permission-mode".into(),
         "dontAsk".into(),
-        "--mcp-config".into(),
-        // Claude Code ≥2.1.303 treats --mcp-config values strictly as
-        // file paths (inline JSON resolves as a missing file). Stage the
-        // server stanza in cache_root and pass the path.
-        mcp_config_file(std::path::Path::new(&exe), endpoint)?,
     ];
+    if std::env::var_os("GRAY_CLAUDE_NO_TOOLS").is_some() {
+        argv.extend(["--tools".into(), String::new()]);
+    } else {
+        let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+        let exe = installed_exe(&exe.to_string_lossy());
+        argv.extend([
+            "--tools".into(),
+            "mcp__gray".into(),
+            "--allowedTools".into(),
+            "mcp__gray".into(),
+            "--mcp-config".into(),
+            mcp_config_file(std::path::Path::new(&exe), endpoint)?,
+        ]);
+    }
     if let Some((sid, uuid)) = resume {
         argv.extend([
             "--resume".into(),
@@ -892,8 +891,11 @@ impl LiveSession {
         // A parked front query blocks everything behind it; it owes a
         // result again once its calls are answered below.
         let front_parked = !self.bridge.unanswered_ids().is_empty();
-        let mut answers: Vec<(String, String)> = Vec::new();
+        let mut answers: Vec<(String, String, Vec<Value>)> = Vec::new();
         let mut user_blocks: Vec<Value> = Vec::new();
+        let mut last_call: Option<String> = None;
+        let mut after_answered = false;
+        let mut shown: std::collections::VecDeque<String> = std::collections::VecDeque::new();
         for item in delta {
             match chat::item_kind(item) {
                 "function_call_output" => {
@@ -901,6 +903,15 @@ impl LiveSession {
                     if self.answered.contains(id) {
                         // Already answered (a re-issued historical call):
                         // absorb silently — it's not a live parked call.
+                        last_call = None;
+                        after_answered = true;
+                        if item
+                            .get("output")
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| t.starts_with("Shown:"))
+                        {
+                            shown.push_back(String::new());
+                        }
                         continue;
                     }
                     let text = item
@@ -927,19 +938,54 @@ impl LiveSession {
                                 json!({"content": [{"type": "text", "text": text}]}),
                             );
                             self.answered.insert(id.to_string());
+                            last_call = Some(id.to_string());
+                            after_answered = false;
+                            if text.starts_with("Shown:") {
+                                shown.push_back(id.to_string());
+                            }
                             continue;
                         }
                         return Ok(Route::Diverge);
                     }
-                    answers.push((id.to_string(), text));
+                    if text.starts_with("Shown:") {
+                        shown.push_back(id.to_string());
+                    }
+                    answers.push((id.to_string(), text, Vec::new()));
+                    last_call = Some(id.to_string());
+                    after_answered = false;
                 }
                 "message" if item.get("role").and_then(Value::as_str) == Some("user") => {
                     let content = item.get("content").cloned().unwrap_or(Value::Null);
                     let text = chat::text_of(&content);
+                    let images = chat::images_of(&content);
+                    if text.is_empty()
+                        && !images.is_empty()
+                        && (last_call.is_some() || after_answered)
+                    {
+                        let target = if shown.is_empty() {
+                            last_call.clone()
+                        } else {
+                            shown.pop_front()
+                        };
+                        if let Some(id) = target.as_deref() {
+                            if let Some(a) = answers.iter_mut().find(|a| a.0 == id) {
+                                a.2.extend(images);
+                            } else if let Some(c) = self
+                                .auto
+                                .get_mut(id)
+                                .and_then(|v| v["content"].as_array_mut())
+                            {
+                                c.extend(images.iter().map(mcp_image));
+                            }
+                        }
+                        continue;
+                    }
+                    last_call = None;
+                    after_answered = false;
                     if !text.is_empty() {
                         user_blocks.push(json!({"type": "text", "text": text}));
                     }
-                    user_blocks.extend(chat::images_of(&content));
+                    user_blocks.extend(images);
                 }
                 // continuation() already rejected assistant-side tail
                 // items; anything else is foreign.
@@ -959,19 +1005,21 @@ impl LiveSession {
         }
         // Any parked call the host produced no result for gets an error
         // answer — leaving it parked would block the front forever.
-        for (id, text) in answers {
+        for (id, text, images) in answers {
             let text = if text.is_empty() {
                 "(no output)".to_string()
             } else {
                 text
             };
-            if self.bridge.answer_text(&id, &text) {
+            let mut content = vec![json!({"type": "text", "text": text})];
+            content.extend(images.iter().map(mcp_image));
+            let result = json!({"content": content});
+            if self.bridge.answer(&id, result.clone()) {
                 if debug_on() {
                     self.sent.push(json!({"mcp_answer": id}));
                 }
                 self.answered.insert(id.clone());
-                self.auto
-                    .insert(id, json!({"content": [{"type": "text", "text": text}]}));
+                self.auto.insert(id, result);
             }
         }
         for id in self.bridge.answer_open_error(NOTE_SUPERSEDED) {
@@ -1263,6 +1311,16 @@ impl LiveSession {
                 return Ok((Term::Done, lines));
             }
             if !self.in_msg && !parked.is_empty() && parked.is_superset(&expected) {
+                if parked == expected
+                    && lines
+                        .iter()
+                        .rev()
+                        .find(|v| v["type"] == "stream_event")
+                        .is_some_and(|v| v["event"]["type"] == "message_stop")
+                {
+                    self.unarrived.clear();
+                    return Ok((Term::Calls, lines));
+                }
                 // The front query is waiting on answers only the host has.
                 // Give the stdout pump a beat first — the assistant event
                 // carrying a parked call's tool_use may still be in flight.
@@ -1317,9 +1375,14 @@ impl LiveSession {
                 // No transport, no tool answers: this query can only hang.
                 return Err("gray MCP bridge closed".into());
             }
+            let step = if !self.in_msg && !expected.is_empty() && parked.is_empty() {
+                Duration::from_millis(5)
+            } else {
+                DRAIN_STEP
+            };
             match self
                 .rx
-                .recv_timeout(DRAIN_STEP.min(deadline.saturating_duration_since(Instant::now())))
+                .recv_timeout(step.min(deadline.saturating_duration_since(Instant::now())))
             {
                 Ok(OutEv::Line(v)) => self.on_line(v, &mut lines, &mut expected)?,
                 Ok(OutEv::Bad(s)) => {
@@ -1910,6 +1973,14 @@ fn dump_debug(sent: &[Value], lines: &[Value], meta: &Value) {
 /// Identity of a user frame as claude replays it: claude re-encodes
 /// images (a 1920x1080 PNG comes back as a resized JPEG), so image blocks
 /// compare by position only and every other block compares exactly.
+fn mcp_image(block: &Value) -> Value {
+    json!({
+        "type": "image",
+        "data": block.pointer("/source/data").cloned().unwrap_or(Value::Null),
+        "mimeType": block.pointer("/source/media_type").cloned().unwrap_or(Value::Null),
+    })
+}
+
 fn replay_key(content: &Value) -> Value {
     match content {
         Value::Array(blocks) => Value::Array(

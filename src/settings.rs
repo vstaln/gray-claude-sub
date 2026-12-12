@@ -90,6 +90,11 @@ impl ToolPolicy {
     /// The persisted policy, or the default. Never errors: a
     /// turn must never fail on a settings read.
     pub fn load() -> Self {
+        if std::env::var_os("GRAY_CLAUDE_NO_TOOLS").is_some() {
+            return Self {
+                allow: BTreeSet::new(),
+            };
+        }
         let Some(path) = file_path() else {
             return Self::default();
         };

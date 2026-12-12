@@ -142,6 +142,13 @@ pub async fn snapshot() -> Result<Arc<Snapshot>, String> {
     if FETCHED.load(Ordering::Relaxed) {
         return Ok(current());
     }
+    if cache_path()
+        .and_then(|path| path.metadata().ok()?.modified().ok()?.elapsed().ok())
+        .is_some_and(|age| age.as_secs() < 900)
+        && !current().models.is_empty()
+    {
+        return Ok(current());
+    }
     let _guard = FETCH_LOCK.lock().await;
     if FETCHED.load(Ordering::Relaxed) {
         return Ok(current());

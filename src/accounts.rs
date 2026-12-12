@@ -467,13 +467,26 @@ pub fn serving() -> Serving {
 
 /// Per-turn selection: resolve the serving account and record the use.
 pub fn pick() -> Result<Option<Pick>, String> {
+    pick_for_turn().map(|(pick, _)| pick)
+}
+
+pub fn pick_for_turn() -> Result<(Option<Pick>, bool), String> {
+    let mut verified = None;
     let n = load_checked()?.accounts.len();
     if n == 0 {
-        return Ok(None);
+        return Ok((None, false));
     }
     for _ in 0..=n {
         match serving() {
-            Serving::Account(p) if verify(&p).is_err() => {}
+            Serving::Account(p) => match check_account(&p) {
+                Err(_) => continue,
+                Ok(checked) => {
+                    if checked {
+                        verified = Some(p);
+                    }
+                    break;
+                }
+            },
             Serving::AllCooling { .. } => {
                 let back = signed_out_picks()
                     .iter()
@@ -494,9 +507,10 @@ pub fn pick() -> Result<Option<Pick>, String> {
                     a.request_count += 1;
                     a.last_used_at = now_secs();
                 }
-                Ok(Some(p))
+                let checked = verified.is_some_and(|v| v.label == p.label && v.home == p.home);
+                Ok((Some(p), checked))
             }
-            Serving::Ambient => Ok(None),
+            Serving::Ambient => Ok((None, false)),
             Serving::AllCooling { reason, .. } => Err(reason),
         }
     })
@@ -515,16 +529,20 @@ fn signed_out_picks() -> Vec<Pick> {
 /// stored for it. A missing login or a different email marks the account
 /// `SignedOut` (never served, never probed); a match clears that mark.
 pub fn verify(p: &Pick) -> Result<(), String> {
+    check_account(p).map(|_| ())
+}
+
+fn check_account(p: &Pick) -> Result<bool, String> {
     let Some(want) = load()
         .accounts
         .iter()
         .find(|a| a.label == p.label)
         .and_then(|a| a.email.clone())
     else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(st) = crate::setup::auth_status(p.home.as_deref()) else {
-        return Ok(());
+        return Ok(false);
     };
     let home = home_text(p.home.as_deref().unwrap_or(Path::new("")));
     let got = st.get("email").and_then(Value::as_str);
@@ -544,7 +562,7 @@ pub fn verify(p: &Pick) -> Result<(), String> {
         }
         Ok(())
     });
-    problem.map_or(Ok(()), Err)
+    problem.map_or(Ok(true), Err)
 }
 
 /// The turn this account served succeeded: clear any recorded failure.
