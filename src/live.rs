@@ -656,8 +656,6 @@ fn argv(
     endpoint: &str,
     resume: Option<&ResumePoint>,
 ) -> Result<Vec<String>, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
-    let exe = installed_exe(&exe.to_string_lossy());
     let mut argv: Vec<String> = vec![
         "-p".into(),
         "--model".into(),
@@ -669,14 +667,6 @@ fn argv(
         "--verbose".into(),
         "--include-partial-messages".into(),
         "--replay-user-messages".into(),
-        // An empty --tools disables builtins AND masks MCP tools; the
-        // server-scoped pattern allows every `gray` tool and nothing
-        // else, and allowedTools pre-approves them — under dontAsk an
-        // unlisted tool is denied locally before it can park.
-        "--tools".into(),
-        "mcp__gray".into(),
-        "--allowedTools".into(),
-        "mcp__gray".into(),
         "--system-prompt".into(),
         system.to_string(),
         "--setting-sources".into(),
@@ -685,12 +675,28 @@ fn argv(
         "--disable-slash-commands".into(),
         "--permission-mode".into(),
         "dontAsk".into(),
-        "--mcp-config".into(),
-        // Claude Code ≥2.1.303 treats --mcp-config values strictly as
-        // file paths (inline JSON resolves as a missing file). Stage the
-        // server stanza in cache_root and pass the path.
-        mcp_config_file(std::path::Path::new(&exe), endpoint)?,
     ];
+    if std::env::var_os("GRAY_CLAUDE_NO_TOOLS").is_some() {
+        argv.extend(["--tools".into(), String::new()]);
+    } else {
+        let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+        let exe = installed_exe(&exe.to_string_lossy());
+        argv.extend([
+            // An empty --tools disables builtins AND masks MCP tools; the
+            // server-scoped pattern allows every `gray` tool and nothing
+            // else, and allowedTools pre-approves them — under dontAsk an
+            // unlisted tool is denied locally before it can park.
+            "--tools".into(),
+            "mcp__gray".into(),
+            "--allowedTools".into(),
+            "mcp__gray".into(),
+            "--mcp-config".into(),
+            // Claude Code ≥2.1.303 treats --mcp-config values strictly as
+            // file paths (inline JSON resolves as a missing file). Stage the
+            // server stanza in cache_root and pass the path.
+            mcp_config_file(std::path::Path::new(&exe), endpoint)?,
+        ]);
+    }
     if let Some((sid, uuid)) = resume {
         argv.extend([
             "--resume".into(),
