@@ -467,13 +467,26 @@ pub fn serving() -> Serving {
 
 /// Per-turn selection: resolve the serving account and record the use.
 pub fn pick() -> Result<Option<Pick>, String> {
+    pick_for_turn().map(|(pick, _)| pick)
+}
+
+pub fn pick_for_turn() -> Result<(Option<Pick>, bool), String> {
+    let mut verified = None;
     let n = load_checked()?.accounts.len();
     if n == 0 {
-        return Ok(None);
+        return Ok((None, false));
     }
     for _ in 0..=n {
         match serving() {
-            Serving::Account(p) if verify(&p).is_err() => {}
+            Serving::Account(p) => match check_account(&p) {
+                Err(_) => continue,
+                Ok(checked) => {
+                    if checked {
+                        verified = Some(p);
+                    }
+                    break;
+                }
+            },
             Serving::AllCooling { .. } => {
                 let back = signed_out_picks()
                     .iter()
@@ -494,9 +507,10 @@ pub fn pick() -> Result<Option<Pick>, String> {
                     a.request_count += 1;
                     a.last_used_at = now_secs();
                 }
-                Ok(Some(p))
+                let checked = verified.is_some_and(|v| v.label == p.label && v.home == p.home);
+                Ok((Some(p), checked))
             }
-            Serving::Ambient => Ok(None),
+            Serving::Ambient => Ok((None, false)),
             Serving::AllCooling { reason, .. } => Err(reason),
         }
     })
@@ -515,16 +529,20 @@ fn signed_out_picks() -> Vec<Pick> {
 /// stored for it. A missing login or a different email marks the account
 /// `SignedOut` (never served, never probed); a match clears that mark.
 pub fn verify(p: &Pick) -> Result<(), String> {
+    check_account(p).map(|_| ())
+}
+
+fn check_account(p: &Pick) -> Result<bool, String> {
     let Some(want) = load()
         .accounts
         .iter()
         .find(|a| a.label == p.label)
         .and_then(|a| a.email.clone())
     else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(st) = crate::setup::auth_status(p.home.as_deref()) else {
-        return Ok(());
+        return Ok(false);
     };
     let home = home_text(p.home.as_deref().unwrap_or(Path::new("")));
     let got = st.get("email").and_then(Value::as_str);
@@ -544,7 +562,7 @@ pub fn verify(p: &Pick) -> Result<(), String> {
         }
         Ok(())
     });
-    problem.map_or(Ok(()), Err)
+    problem.map_or(Ok(true), Err)
 }
 
 /// The turn this account served succeeded: clear any recorded failure.
@@ -690,7 +708,7 @@ fn dur_prefix(text: &str) -> Option<Duration> {
 /// Howard Hinnant's `days_from_civil`: days since 1970-01-01.
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(146097);
+    let era = y.div_euclid(400);
     let yoe = y - era * 400;
     let doy = (153 * if m > 2 { m - 3 } else { m + 9 } + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy as i64;
@@ -970,7 +988,34 @@ fn admit(label: &str, source: &Source) -> Result<Insert, String> {
     // Dedupe on a verified upstream identity only — `email`/`orgId` can
     // be null until the first online call, and a null never proves two
     // homes are the same account.
+    let ambient = crate::setup::auth_status(None)
+        .filter(|s| s.get("loggedIn").and_then(Value::as_bool) == Some(true));
     mutate(true, |store| {
+        if store.accounts.is_empty()
+            && let Some(amb) = &ambient
+        {
+            let amb_email = amb.get("email").and_then(Value::as_str).map(str::to_string);
+            let amb_org = amb
+                .get("orgName")
+                .and_then(Value::as_str)
+                .or_else(|| amb.get("orgId").and_then(Value::as_str))
+                .map(str::to_string);
+            let same = amb_email.is_some() && amb_email == email && amb_org == org;
+            if !same && label != "default" {
+                store.accounts.push(Account {
+                    label: "default".to_string(),
+                    home: PathBuf::new(),
+                    email: amb_email,
+                    org: amb_org,
+                    added_at: now_secs(),
+                    health: Health::Ready,
+                    cooldown_until: 0,
+                    last_error: None,
+                    request_count: 0,
+                    last_used_at: 0,
+                });
+            }
+        }
         if store.accounts.iter().any(|a| a.label == label) {
             return Err(format!("account {label:?} already exists"));
         }

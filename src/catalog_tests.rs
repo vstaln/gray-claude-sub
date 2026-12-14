@@ -142,12 +142,7 @@ fn display_name_restores_version_dots() {
 #[test]
 fn catalog_covers_aliases_and_bare_ids() {
     let ids = all_ids_in(&live());
-    for want in [
-        "sonnet",
-        "haiku",
-        "claude-haiku-9-9",
-        "claude-sonnet-5-5[1m]",
-    ] {
+    for want in ["claude-haiku-9-9", "claude-sonnet-5-5[1m]"] {
         assert!(ids.contains(&want.to_string()), "missing {want}: {ids:?}");
     }
     // 200K routes don't get a [1m] variant.
@@ -244,5 +239,5 @@ fn failed_fetch_with_cache_serves_the_cache() {
         "connection refused".into(),
     ))
     .expect("cached routes still list");
-    assert!(got.models.iter().any(|m| m.id == "sonnet"));
+    assert!(got.models.iter().any(|m| m.id == "claude-sonnet-5-5"));
 }

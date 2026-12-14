@@ -282,7 +282,11 @@ async fn handle(relays: &Relays, request: &Request) -> Result<Value, ProviderRpc
                         .collect()
                 })
                 .unwrap_or_default();
-            manifest::run_command(name, &argv)
+            let raw = params.get("raw").and_then(Value::as_str);
+            let provider_id = params
+                .pointer("/session/model/provider_id")
+                .and_then(Value::as_str);
+            manifest::run_command_with_context(name, &argv, raw, provider_id)
                 .ok_or_else(|| ProviderRpcError::Protocol(format!("unknown command: {name}")))
         }
         "plugin/shutdown" => Ok(json!({})),
@@ -325,13 +329,13 @@ async fn chat_turn(relays: &Relays, params: Value) -> Result<Value, ProviderRpcE
     // Multi-account pick (accounts.json absent/empty → None → the ambient
     // login, unchanged behavior). The choice rides the relay intent so
     // pool matching, spawning and cooldown bookkeeping all see it.
-    let account = accounts::pick().map_err(ProviderRpcError::Unavailable)?;
+    let (account, verified) = accounts::pick_for_turn().map_err(ProviderRpcError::Unavailable)?;
     // No login, no relay: `/connect` shows the hint instead of a turn that
     // dies later. A confirmed ambient login is remembered for this
     // sidecar's life; pooled accounts probe their own home every time —
     // a global "logged in" verdict would hide a sibling account's gap.
     static LOGGED_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if account.is_some() || !LOGGED_IN.load(std::sync::atomic::Ordering::Relaxed) {
+    if !verified && (account.is_some() || !LOGGED_IN.load(std::sync::atomic::Ordering::Relaxed)) {
         match setup::probe_login(account.as_ref().and_then(|p| p.home.as_deref())) {
             setup::LoginState::LoggedOut => {
                 return Err(ProviderRpcError::Unavailable(match &account {

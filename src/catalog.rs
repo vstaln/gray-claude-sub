@@ -142,6 +142,13 @@ pub async fn snapshot() -> Result<Arc<Snapshot>, String> {
     if FETCHED.load(Ordering::Relaxed) {
         return Ok(current());
     }
+    if cache_path()
+        .and_then(|path| path.metadata().ok()?.modified().ok()?.elapsed().ok())
+        .is_some_and(|age| age.as_secs() < 900)
+        && !current().models.is_empty()
+    {
+        return Ok(current());
+    }
     let _guard = FETCH_LOCK.lock().await;
     if FETCHED.load(Ordering::Relaxed) {
         return Ok(current());
@@ -266,22 +273,14 @@ pub fn native_model(model: &str) -> Result<String, String> {
     native_model_in(model, &current())
 }
 
-/// Every routable id: canonical ids, `[1m]` variants of 1M routes, and
-/// one bare alias per family present in the snapshot.
 pub fn all_ids_in(s: &Snapshot) -> Vec<String> {
     let mut out = Vec::new();
-    let mut families: Vec<&str> = Vec::new();
     for m in &s.models {
         out.push(m.id.clone());
         if m.window == Some(1_000_000) {
             out.push(format!("{}[1m]", m.id));
         }
-        let f = family(m);
-        if !families.contains(&f) {
-            families.push(f);
-        }
     }
-    out.extend(families.into_iter().map(str::to_string));
     out.sort();
     out.dedup();
     out
