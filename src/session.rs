@@ -283,6 +283,43 @@ pub fn synthesize(frames: &[Value], home: Option<&Path>) -> Option<ResumePoint> 
     Some((sid, at))
 }
 
+pub fn fork_at(sid: &str, home: Option<&Path>, marks: &[String]) -> Option<ResumePoint> {
+    let path = session_file(sid, home)?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let lines: Vec<&str> = text.lines().collect();
+    let mut missing: std::collections::HashSet<&str> = marks.iter().map(String::as_str).collect();
+    let mut end: Option<(usize, String)> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let mut borne: Vec<&str> = v
+            .pointer("/message/content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b.get("tool_use_id").and_then(Value::as_str))
+            .collect();
+        borne.extend(v.pointer("/message/id").and_then(Value::as_str));
+        if borne.iter().any(|m| marks.iter().any(|k| k == m))
+            && let Some(uuid) = v.get("uuid").and_then(Value::as_str)
+        {
+            missing.retain(|m| !borne.contains(m));
+            end = Some((i, uuid.to_string()));
+        }
+    }
+    let (last, uuid) = end.filter(|_| missing.is_empty())?;
+    let fork = new_uuid();
+    let body = lines[..=last].join("\n").replace(sid, &fork) + "\n";
+    touch_ledger(&fork);
+    write_atomic(
+        &path.with_file_name(format!("{fork}.jsonl")),
+        body.as_bytes(),
+    )
+    .ok()?;
+    Some((fork, uuid))
+}
+
 /// Session file the CLI keeps for `sid` under the current cwd.
 fn session_file(sid: &str, home: Option<&Path>) -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
@@ -326,9 +363,11 @@ pub fn prune_native_tool_results(sid: &str, home: Option<&Path>) -> bool {
 }
 
 /// [`prune_native_tool_results`] on transcript text: drop every `user`
-/// entry carrying `sourceToolAssistantUUID` and re-parent its children onto
-/// its parent. Parallel calls need the re-parenting: native chains the
-/// second tool_use block's entry under the first block's error result.
+/// entry holding native's "No such tool available" error and re-parent its
+/// children onto its parent. Results the `gray` MCP server returned carry the
+/// same `sourceToolAssistantUUID` mark and stay. Parallel calls need the
+/// re-parenting: native chains the second tool_use block's entry under the
+/// first block's error result.
 /// `None` when nothing needs dropping. Lines that don't parse are kept
 /// verbatim.
 pub fn prune_lines(text: &str) -> Option<String> {
@@ -350,6 +389,9 @@ pub fn prune_lines(text: &str) -> Option<String> {
             .unwrap_or_else(|| parent.clone());
         if v.get("type").and_then(Value::as_str) == Some("user")
             && v.get("sourceToolAssistantUUID").is_some()
+            && v.get("toolUseResult")
+                .and_then(Value::as_str)
+                .is_some_and(|r| r.starts_with("Error: No such tool available"))
         {
             changed = true;
             if let Some(u) = v.get("uuid").and_then(Value::as_str) {

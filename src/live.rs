@@ -225,6 +225,7 @@ pub struct LiveSession {
 /// that prefix); `at` bounds how long a leaked entry can stall takes.
 struct Busy {
     pid: u32,
+    sid: String,
     native_model: String,
     system: String,
     effort: Option<String>,
@@ -237,6 +238,7 @@ struct Busy {
 fn busy_entry(s: &LiveSession, absorbed: Vec<Value>) -> Busy {
     Busy {
         pid: s.pid,
+        sid: s.sid.clone(),
         native_model: s.native_model.clone(),
         system: s.system.clone(),
         effort: s.effort.clone(),
@@ -2070,9 +2072,11 @@ fn cred_stamp(home: Option<&Path>) -> Option<(u64, u64)> {
 /// continuing the live child would queue the summary prompt into the
 /// running conversation and supersede the tool calls parked in it, and
 /// the stored point would `--resume` the conversation's own transcript in
-/// a second process. History loads from a fresh synthetic transcript
-/// (stdin replay as fallback); the child and its transcript are discarded
-/// after the one answer.
+/// a second process. History loads from a copy of the conversation's own
+/// native transcript, so the request repeats the prefix upstream already
+/// cached, context entries native added included; a synthetic transcript,
+/// then stdin replay, are the fallbacks. The child and its transcript are
+/// discarded after the one answer.
 pub fn run_isolated(
     body: &Value,
     model: &str,
@@ -2098,9 +2102,16 @@ pub fn run_isolated(
     let home = home.as_deref();
     let deadline = Instant::now() + timeout;
     let split = isolated_split(&turn.frames);
-    let synthetic = (split > 0)
-        .then(|| session::synthesize(&turn.frames[..split], home))
-        .flatten();
+    let forked = fork_conversation(&turn, effort, home);
+    let (history, tail) = match forked {
+        Some((at, tail)) => (Some(at), tail),
+        None => (
+            (split > 0)
+                .then(|| session::synthesize(&turn.frames[..split], home))
+                .flatten(),
+            turn.frames[split..].to_vec(),
+        ),
+    };
     let mut throwaway: Vec<String> = Vec::new();
     let mut attempt = |resume: Option<&ResumePoint>, tail: &[Value]| {
         let r = spawn_live_retried(&turn, tools.clone(), effort, resume, tail, deadline, home);
@@ -2109,11 +2120,11 @@ pub fn run_isolated(
         }
         r
     };
-    let mut result = match &synthetic {
-        Some(at) => attempt(Some(at), &turn.frames[split..]),
+    let mut result = match &history {
+        Some(at) => attempt(Some(at), &tail),
         None => attempt(None, &turn.frames),
     };
-    if synthetic.is_some()
+    if history.is_some()
         && let Ok((s, Term::Done, lines)) = &mut result
         && chat::judge(lines, true)
             .err()
@@ -2126,7 +2137,7 @@ pub fn run_isolated(
         s.close();
         (term, lines)
     });
-    for sid in synthetic.iter().map(|(sid, _)| sid).chain(throwaway.iter()) {
+    for sid in history.iter().map(|(sid, _)| sid).chain(throwaway.iter()) {
         session::discard(sid, home);
     }
     let (term, lines) = outcome?;
@@ -2134,6 +2145,75 @@ pub fn run_isolated(
         chat::judge(&lines, true)?;
     }
     Ok(lines)
+}
+
+fn fork_conversation(
+    turn: &PreparedTurn,
+    effort: Option<&str>,
+    home: Option<&Path>,
+) -> Option<(ResumePoint, Vec<Value>)> {
+    let history = &turn.input[..turn.input.len().checked_sub(1)?];
+    let sid = {
+        let pool = locked_pool();
+        let live = pool.live.iter().map(|s| {
+            (
+                &s.sid,
+                &s.native_model,
+                &s.system,
+                &s.effort,
+                &s.home,
+                &s.absorbed,
+            )
+        });
+        let busy = pool.busy.iter().map(|b| {
+            (
+                &b.sid,
+                &b.native_model,
+                &b.system,
+                &b.effort,
+                &b.home,
+                &b.absorbed,
+            )
+        });
+        live.chain(busy)
+            .filter(|(sid, model, system, eff, h, absorbed)| {
+                let shared = absorbed.len().min(history.len());
+                !sid.is_empty()
+                    && **model == turn.native_model
+                    && **system == turn.system
+                    && eff.as_deref() == effort
+                    && h.as_deref() == home
+                    && shared > 0
+                    && absorbed[..shared] == history[..shared]
+                    && history[shared..].iter().all(assistant_side)
+            })
+            .max_by_key(|(.., absorbed)| absorbed.len().min(history.len()))
+            .map(|(sid, ..)| sid.clone())?
+    };
+    let (last, earlier) = turn.frames.split_last()?;
+    let (results, rest): (Vec<Value>, Vec<Value>) = last
+        .pointer("/message/content")
+        .and_then(Value::as_array)?
+        .iter()
+        .cloned()
+        .partition(|b| b["type"] == "tool_result");
+    let marks: Vec<String> = if results.is_empty() {
+        vec![
+            earlier
+                .last()?
+                .pointer("/message/id")?
+                .as_str()?
+                .to_string(),
+        ]
+    } else {
+        results
+            .iter()
+            .filter_map(|r| r["tool_use_id"].as_str().map(str::to_string))
+            .collect()
+    };
+    let at = session::fork_at(&sid, home, &marks)?;
+    let tail = json!({"type": "user", "message": {"role": "user", "content": rest}});
+    Some((at, vec![tail]))
 }
 
 /// Where a side request's history ends and its own tail begins: after the
