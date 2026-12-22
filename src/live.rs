@@ -959,7 +959,7 @@ impl LiveSession {
                 "message" if item.get("role").and_then(Value::as_str) == Some("user") => {
                     let content = item.get("content").cloned().unwrap_or(Value::Null);
                     let text = chat::text_of(&content);
-                    let images = chat::images_of(&content);
+                    let mut images = chat::media_of(&content);
                     if text.is_empty()
                         && !images.is_empty()
                         && (last_call.is_some() || after_answered)
@@ -969,7 +969,9 @@ impl LiveSession {
                         } else {
                             shown.pop_front()
                         };
-                        if let Some(id) = target.as_deref() {
+                        if let Some(id) = target.as_deref().filter(|id| !id.is_empty()) {
+                            let is_document = |b: &mut Value| b["type"] == "document";
+                            user_blocks.extend(images.extract_if(.., is_document));
                             if let Some(a) = answers.iter_mut().find(|a| a.0 == id) {
                                 a.2.extend(images);
                             } else if let Some(c) = self
@@ -1998,7 +2000,7 @@ fn replay_key(content: &Value) -> Value {
             blocks
                 .iter()
                 .map(|b| match b.get("type").and_then(Value::as_str) {
-                    Some("image") => json!({"type": "image"}),
+                    Some(kind @ ("image" | "document")) => json!({"type": kind}),
                     _ => b.clone(),
                 })
                 .collect(),

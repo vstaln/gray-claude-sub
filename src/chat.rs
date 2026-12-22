@@ -111,17 +111,26 @@ pub(crate) fn text_of(blocks: &Value) -> String {
     }
 }
 
-/// Anthropic image blocks for the `input_image` data-URL parts in `blocks`.
-pub(crate) fn images_of(blocks: &Value) -> Vec<Value> {
+/// Anthropic image and document blocks for the `input_image` and
+/// `input_file` data-URL parts in `blocks`.
+pub(crate) fn media_of(blocks: &Value) -> Vec<Value> {
     let Value::Array(arr) = blocks else {
         return Vec::new();
     };
     arr.iter()
-        .filter(|b| b.get("type").and_then(Value::as_str) == Some("input_image"))
-        .filter_map(|b| b.get("image_url").and_then(Value::as_str))
-        .filter_map(|u| u.strip_prefix("data:")?.split_once(";base64,"))
-        .map(|(mt, data)| {
-            json!({"type": "image", "source": {"type": "base64", "media_type": mt, "data": data}})
+        .filter_map(|b| {
+            let (kind, url) = match b.get("type").and_then(Value::as_str)? {
+                "input_image" => ("image", b.get("image_url")?),
+                "input_file" => ("document", b.get("file_data")?),
+                _ => return None,
+            };
+            let (mt, data) = url
+                .as_str()?
+                .strip_prefix("data:")?
+                .split_once(";base64,")?;
+            Some(
+                json!({"type": kind, "source": {"type": "base64", "media_type": mt, "data": data}}),
+            )
         })
         .collect()
 }
@@ -246,7 +255,7 @@ pub fn prepare_turn(body: &Value, model: &str) -> Result<PreparedTurn, String> {
                     if !text.is_empty() {
                         blocks.push(json!({"type": "text", "text": text}));
                     }
-                    blocks.extend(images_of(&content));
+                    blocks.extend(media_of(&content));
                     if blocks.is_empty() {
                         continue;
                     }
