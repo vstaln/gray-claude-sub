@@ -667,6 +667,16 @@ fn installed_exe(exe: &str) -> String {
     exe.strip_suffix(" (deleted)").unwrap_or(exe).to_string()
 }
 
+pub const ULTRA: &str = "ultra";
+
+const SHARE_WORK: &str = "# Ultra\n\nThe user chose Ultra: get the best result you can, and share the work out when that helps. For any task with parts that can go on independently, start subagents with `kit subagent_spawn`, giving each one a self-contained brief and its own files or its own question. When their reports arrive, check the claims that matter against the real files or output, have a separate subagent review any substantial change, and fix what it finds before you answer. Do small or strictly sequential work yourself. If `kit subagent_spawn` is not available, do all of the work yourself just as thoroughly.";
+
+fn shares_work(effort: Option<&str>) -> bool {
+    effort == Some(ULTRA)
+        && std::env::var("GRAY_SESSION_ORIGIN").as_deref() != Ok("subagent")
+        && std::env::var_os("GRAY_SUBAGENTS_ACTIVE").is_none()
+}
+
 /// Build the child argv for one live session: the old per-turn flag set
 /// minus `--max-turns` (the MCP park is the tool boundary now) and minus
 /// the `--settings`/`CLAUDE_CODE_EXTRA_BODY` staging (tools arrive via the
@@ -691,7 +701,10 @@ fn argv(
         "--include-partial-messages".into(),
         "--replay-user-messages".into(),
         "--system-prompt".into(),
-        system.to_string(),
+        match shares_work(effort) {
+            true => format!("{system}\n\n{SHARE_WORK}"),
+            false => system.to_string(),
+        },
         "--setting-sources".into(),
         String::new(),
         "--strict-mcp-config".into(),
@@ -723,7 +736,7 @@ fn argv(
     }
     if let Some(e) = effort.filter(|e| *e != "off") {
         argv.push("--effort".into());
-        argv.push(e.to_string());
+        argv.push(if e == ULTRA { "max" } else { e }.to_string());
     }
     Ok(argv)
 }

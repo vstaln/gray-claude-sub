@@ -248,9 +248,14 @@ pub fn context_window(model: &str) -> Option<u32> {
 /// [`context_window_in`], so a `[1m]` route and a family alias carry their
 /// model's tiers. Empty when the page names none for the model.
 pub fn efforts_in(model: &str, s: &Snapshot) -> Vec<String> {
-    s.by_id(canonical_in(model, s))
+    let mut efforts = s
+        .by_id(canonical_in(model, s))
         .map(|m| m.efforts.clone())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if efforts.iter().any(|e| e == "max") {
+        efforts.push(crate::live::ULTRA.to_string());
+    }
+    efforts
 }
 
 /// Native `--model` selection: ids with a 1M window get `[1m]`, 200K ids
