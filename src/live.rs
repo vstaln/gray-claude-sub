@@ -668,6 +668,8 @@ fn argv(
         "stream-json".into(),
         "--verbose".into(),
         "--include-partial-messages".into(),
+        "--thinking-display".into(),
+        "summarized".into(),
         "--replay-user-messages".into(),
         "--system-prompt".into(),
         system.to_string(),
