@@ -8,9 +8,11 @@
 //! `accounts` list) the plugin serves the ambient login exactly as
 //! before — zero-config back-compat.
 //!
-//! Selection is per `provider/chat` turn: `fill_first` (the default)
-//! takes the first non-cooled account in file order; `least_used` takes
-//! the non-cooled account with the oldest `last_used_at`. `account use`
+//! Selection is per `provider/chat` turn: `auto` (the default) stays on
+//! the account in use, so its prompt cache keeps working, until a usage
+//! window is nearly full, then takes the one with room whose week resets
+//! soonest; `fill_first` takes the first non-cooled account in file
+//! order; `least_used` takes the one with the oldest `last_used_at`. `account use`
 //! pins a label: a usable pinned account always serves, else the
 //! strategy picks among the rest.
 //!
@@ -39,6 +41,7 @@ const SOLE_CAP: u64 = 60;
 /// Sanity bound on a parsed reset hint (weekly windows reset within a
 /// week; a bogus parse must not bench an account forever).
 const MAX_RESET: u64 = 8 * 24 * 3600;
+const NEARLY_FULL: f64 = 97.0;
 
 /// One credential home in the pool. `home` is the `CLAUDE_CONFIG_DIR`
 /// the spawned `claude` child gets (empty = the ambient login, spawned
@@ -88,8 +91,9 @@ pub enum Health {
 #[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Debug)]
 #[serde(rename_all = "snake_case")]
 enum Strategy {
-    LeastUsed,
     #[default]
+    Auto,
+    LeastUsed,
     #[serde(other)]
     FillFirst,
 }
@@ -97,6 +101,7 @@ enum Strategy {
 impl Strategy {
     fn name(self) -> &'static str {
         match self {
+            Strategy::Auto => "auto",
             Strategy::FillFirst => "fill_first",
             Strategy::LeastUsed => "least_used",
         }
@@ -421,6 +426,7 @@ fn serve(store: &Store) -> Serving {
         return Serving::Account(pick_of(a));
     }
     let next = match store.strategy {
+        Strategy::Auto => roomiest(store, now),
         Strategy::LeastUsed => store
             .accounts
             .iter()
@@ -457,6 +463,52 @@ fn serve(store: &Store) -> Serving {
             crate::session::iso_timestamp(UNIX_EPOCH + Duration::from_secs(until)),
         ),
     }
+}
+
+fn windows(label: &str, now: u64) -> Vec<(bool, f64, i64)> {
+    let limits = crate::usage::cached(label).map(|(limits, _)| limits);
+    let listed = limits
+        .as_ref()
+        .and_then(|l| l.get("windows")?.as_array().cloned());
+    listed
+        .into_iter()
+        .flatten()
+        .filter_map(|w| {
+            let weekly = match w.get("id")?.as_str()? {
+                "five_hour" => false,
+                "seven_day" => true,
+                _ => return None,
+            };
+            let resets = w
+                .get("resets_at")
+                .and_then(Value::as_str)
+                .and_then(iso_epoch)
+                .filter(|at| *at > now as i64)?;
+            Some((weekly, w.get("used_percent")?.as_f64()?, resets))
+        })
+        .collect()
+}
+
+fn roomiest(store: &Store, now: u64) -> Option<&Account> {
+    let roomy = |a: &&Account| {
+        let mut windows = windows(&a.label, now).into_iter();
+        windows.all(|(_, used, _)| used < NEARLY_FULL)
+    };
+    let expires = |a: &&Account| {
+        let weekly = windows(&a.label, now).into_iter().find(|w| w.0);
+        weekly.map_or(i64::MAX, |(_, _, resets)| resets)
+    };
+    let able = || store.accounts.iter().filter(|a| usable(a, now));
+    let current = store
+        .accounts
+        .iter()
+        .max_by_key(|a| a.last_used_at)
+        .filter(|a| usable(a, now));
+    current
+        .filter(roomy)
+        .or_else(|| able().filter(roomy).min_by_key(expires))
+        .or(current)
+        .or_else(|| able().next())
 }
 
 /// The account a turn would use — read-only (no use recorded). Probes
@@ -832,7 +884,7 @@ claude-sub account — multiple Claude logins behind one provider.
   claude-sub account remove [--keep] <label>       drop an account (+its managed home)
   claude-sub account reset [<label>|--all]       forget cached cooldowns and let
                                                   the next turn re-probe usage
-  claude-sub account strategy <fill_first|least_used>
+  claude-sub account strategy <auto|fill_first|least_used>
                                                   pick order among usable accounts
   claude-sub account status                        which account serves now
   claude-sub account usage [<label>]               quota windows per account, or one (--json)
@@ -907,6 +959,7 @@ fn store_json(store: &Store) -> Result<String, String> {
         "plugin": crate::manifest::PLUGIN_NAME,
         "provider": crate::manifest::PROVIDER_ID,
         "strategy": store.strategy.name(),
+        "strategies": ["auto", "fill_first", "least_used"],
         "selected": store.selected,
         "ambient": store.accounts.is_empty(),
         "accounts": accounts,
@@ -1277,11 +1330,12 @@ fn cmd_strategy(args: &[String], json: bool) -> Result<String, String> {
             }
             return Ok(format!("strategy: {cur}"));
         }
+        Some("auto") => Strategy::Auto,
         Some("fill_first") => Strategy::FillFirst,
         Some("least_used") => Strategy::LeastUsed,
         Some(other) => {
             return Err(format!(
-                "unknown strategy {other:?} — fill_first or least_used"
+                "unknown strategy {other:?} — auto, fill_first or least_used"
             ));
         }
     };
@@ -1379,7 +1433,7 @@ fn cmd_list(json: bool) -> Result<String, String> {
         out.push_str(&account_line(a, now, &store.selected));
         out.push('\n');
     }
-    out.push_str("`use` pins *; fill_first order is file order.");
+    out.push_str("`use` pins *; `use --clear` goes back to the strategy.");
     Ok(out)
 }
 
