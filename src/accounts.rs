@@ -411,19 +411,31 @@ fn pick_of(a: &Account) -> Pick {
     }
 }
 
+static CHAT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn for_chat(params: &Value) {
+    let label = params.get("account").and_then(Value::as_str);
+    *CHAT.lock().unwrap_or_else(|e| e.into_inner()) = label.map(str::to_string);
+}
+
+fn wanted(selected: Option<&str>) -> Vec<String> {
+    let chat = CHAT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    chat.into_iter()
+        .chain(selected.map(str::to_string))
+        .collect()
+}
+
 fn serve(store: &Store) -> Serving {
     if store.accounts.is_empty() {
         return Serving::Ambient;
     }
     let now = now_secs();
     // A usable pinned account always serves.
-    if let Some(sel) = store.selected.as_deref()
-        && let Some(a) = store
-            .accounts
-            .iter()
-            .find(|a| a.label == sel && usable(a, now))
-    {
-        return Serving::Account(pick_of(a));
+    for sel in wanted(store.selected.as_deref()) {
+        let mut accounts = store.accounts.iter();
+        if let Some(a) = accounts.find(|a| a.label == sel && usable(a, now)) {
+            return Serving::Account(pick_of(a));
+        }
     }
     let next = match store.strategy {
         Strategy::Auto => roomiest(store, now),
@@ -962,6 +974,7 @@ fn store_json(store: &Store) -> Result<String, String> {
         "strategies": ["auto", "fill_first", "least_used"],
         "selected": store.selected,
         "ambient": store.accounts.is_empty(),
+        "per_chat": true,
         "accounts": accounts,
         "serving": serving,
     }))

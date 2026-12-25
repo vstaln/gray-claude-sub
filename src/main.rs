@@ -329,6 +329,7 @@ async fn chat_turn(relays: &Relays, params: Value) -> Result<Value, ProviderRpcE
     // Multi-account pick (accounts.json absent/empty → None → the ambient
     // login, unchanged behavior). The choice rides the relay intent so
     // pool matching, spawning and cooldown bookkeeping all see it.
+    accounts::for_chat(&params);
     let (account, verified) = accounts::pick_for_turn().map_err(ProviderRpcError::Unavailable)?;
     // No login, no relay: `/connect` shows the hint instead of a turn that
     // dies later. A confirmed ambient login is remembered for this
