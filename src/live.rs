@@ -1634,6 +1634,9 @@ fn spawn_child(
         .env("DISABLE_AUTO_COMPACT", "1")
         .env("DISABLE_COMPACT", "1")
         .env("CLAUDE_CODE_TOTAL_TOKENS_REMINDER", "off")
+        // Claude otherwise drops a tool call that is silent for 30 minutes and
+        // answers it itself, after which every later call in the session fails.
+        .env("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "0")
         // A turn must never pop a browser out of a stale login.
         .env("BROWSER", "/bin/true")
         .env("DISPLAY", "")
