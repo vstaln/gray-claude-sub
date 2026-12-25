@@ -605,7 +605,7 @@ fn check_account(p: &Pick) -> Result<bool, String> {
     else {
         return Ok(false);
     };
-    let Some(st) = crate::setup::auth_status(p.home.as_deref()) else {
+    let Some(st) = crate::setup::known_status(p.home.as_deref()) else {
         return Ok(false);
     };
     let home = home_text(p.home.as_deref().unwrap_or(Path::new("")));
@@ -854,7 +854,7 @@ fn iso_epoch(text: &str) -> Option<i64> {
 /// Honor an upstream-provided reset hint: `Retry-After`/retry-in
 /// seconds, `resets in <duration>`, or `resets at <datetime>`.
 fn parse_retry_after(msg: &str) -> Option<Duration> {
-    let low = msg.to_lowercase();
+    let low = msg.to_ascii_lowercase();
     for key in ["retry-after", "retry after"] {
         if let Some(i) = low.find(key)
             && let Some(d) = dur_prefix(low[i + key.len()..].trim_start_matches([':', '=']))

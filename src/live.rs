@@ -2096,7 +2096,7 @@ pub fn run_turn(
 
 /// Identity of the credential file a child would read at spawn, under the
 /// home's lock so a sibling's refresh is never read half-written.
-fn cred_stamp(home: Option<&Path>) -> Option<(u64, u64)> {
+pub(crate) fn cred_stamp(home: Option<&Path>) -> Option<(u64, u64)> {
     let path = session::claude_home(home)?.join(".credentials.json");
     let _lock = session::lock_file(&path).ok()?;
     let bytes = std::fs::read(&path).ok()?;

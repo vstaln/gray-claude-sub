@@ -333,7 +333,7 @@ async fn chat_turn(relays: &Relays, params: Value) -> Result<Value, ProviderRpcE
     let (account, verified) = accounts::pick_for_turn().map_err(ProviderRpcError::Unavailable)?;
     // No login, no relay: `/connect` shows the hint instead of a turn that
     // dies later. A confirmed ambient login is remembered for this
-    // sidecar's life; pooled accounts probe their own home every time —
+    // sidecar's life; pooled accounts are checked against their own home —
     // a global "logged in" verdict would hide a sibling account's gap.
     static LOGGED_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !verified && (account.is_some() || !LOGGED_IN.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -364,42 +364,28 @@ async fn chat_turn(relays: &Relays, params: Value) -> Result<Value, ProviderRpcE
     // (and in the turn pipeline) sees live ids even when the host skips
     // `provider/models`. A failed fetch is a no-op — the cache, or nothing, answers.
     let _ = catalog::snapshot().await;
+    let native_model = catalog::native_model(&model).map_err(ProviderRpcError::Unavailable)?;
+    let port = relay::port(relays).map_err(ProviderRpcError::Unavailable)?;
     let bearer = format!("claude-sub-{}", hex_id());
-    // The relay server is per-turn: bind now so the host gets a live port.
-    // The admitted POST carries the Responses body; the handler translates,
-    // spawns native, folds SSE and streams it back.
     let intent = relay::RelayIntent {
-        model: model.clone(),
-        effort: effort.clone(),
+        model,
+        effort,
         account,
     };
-    relays
-        .lock()
-        .map(|mut r| {
-            r.insert(bearer.clone(), intent);
-        })
-        .ok();
-    let relays2 = relays.clone();
-    let bearer2 = bearer.clone();
-    let (port, _handle) =
-        relay::start_turn_server(relays2, bearer2).map_err(ProviderRpcError::Unavailable)?;
-    // The handle is intentionally detached: the turn ends when the admitted
-    // POST completes (or the sidecar exits); the OS reaps the listener.
-    std::mem::forget(_handle);
+    if let Ok(mut parked) = relays.lock() {
+        parked.insert(bearer.clone(), intent);
+    }
     Ok(json!({
         "relay_url": format!("http://127.0.0.1:{port}/relay/{bearer}/responses"),
         "relay_token": bearer,
-        "native_model": catalog::native_model(&model).map_err(ProviderRpcError::Unavailable)?,
+        "native_model": native_model,
     }))
 }
 
 fn hex_id() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let t = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    format!("{:08x}{:08x}", t, std::process::id())
+    use std::hash::{BuildHasher, RandomState};
+    let word = || RandomState::new().hash_one(std::time::Instant::now());
+    format!("{:016x}{:016x}", word(), word())
 }
 
 fn ensure_provider(provider: &str, auth_method: &str) -> Result<(), ProviderRpcError> {
