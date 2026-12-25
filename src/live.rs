@@ -191,6 +191,7 @@ pub struct LiveSession {
     /// A settled 429 rides the session: keepalives skip it, real turns
     /// still try it.
     rate_limited: bool,
+    host_session: String,
     /// claude's own session id, from the stream (debug/trace only).
     sid: String,
     pid: u32,
@@ -584,13 +585,33 @@ pub(crate) fn take_refresh_candidate() -> Option<LiveSession> {
     Some(s)
 }
 
+fn report_warm(s: &LiveSession) {
+    let superseded = locked_pool()
+        .live
+        .iter()
+        .any(|o| o.host_session == s.host_session && o.last_used > s.last_used);
+    if !s.host_session.is_empty() && !superseded {
+        println!(
+            "{}",
+            json!({
+                "id": format!("cache-warmed-{}", s.pid),
+                "method": "host/cache_warmed",
+                "params": {"session": s.host_session},
+            })
+        );
+    }
+}
+
 /// Fold a finished refresh back in: upstream contact happened either way,
 /// a dead wire kills the session, anything else counts toward the failure
 /// cap the reaper enforces.
 pub(crate) fn finish_refresh(mut s: LiveSession, err: Option<&str>) {
     s.last_contact = Some(Instant::now());
     match err {
-        None => s.failures = 0,
+        None => {
+            s.failures = 0;
+            report_warm(&s);
+        }
         Some(e) => {
             if chat::api_error(e).is_some_and(|(c, _)| c == 429) {
                 s.rate_limited = true;
@@ -1715,6 +1736,7 @@ fn spawn_child(
         last_contact: None,
         failures: 0,
         rate_limited: false,
+        host_session: turn.host_session.clone(),
         sid: String::new(),
         pid,
         home: home.map(Path::to_path_buf),
@@ -1749,6 +1771,7 @@ fn spawn_idle(rec: &session::Record) -> Option<LiveSession> {
         input: Vec::new(),
         names: Vec::new(),
         native_model: rec.model.clone(),
+        host_session: rec.host_session.clone(),
     };
     let point: ResumePoint = (rec.sid.clone(), rec.uuid.clone());
     let mut s = spawn_child(
@@ -1940,6 +1963,7 @@ fn record_point(turn: &PreparedTurn, s: &LiveSession, lines: &[Value]) {
                 absorbed: s.absorbed.clone(),
                 reply_call_ids: s.reply_call_ids.clone(),
                 reply_text: s.reply_text.clone(),
+                host_session: s.host_session.clone(),
                 home: s
                     .home
                     .as_ref()

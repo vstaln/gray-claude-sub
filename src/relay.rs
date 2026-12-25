@@ -98,6 +98,7 @@ fn handle_conn(
         len,
         auth,
         isolated,
+        session,
     } = parse_head(&String::from_utf8_lossy(&head));
     let header_end = head
         .windows(4)
@@ -149,7 +150,7 @@ fn handle_conn(
         let intents = intents.clone();
         let bearer = bearer.to_string();
         std::thread::spawn(move || {
-            let _ = tx.send(run_turn(&intents, &bearer, &body, isolated));
+            let _ = tx.send(run_turn(&intents, &bearer, &body, isolated, &session));
         });
     }
     match rx.recv_timeout(HEADER_GRACE) {
@@ -232,6 +233,7 @@ struct Head {
     len: usize,
     auth: String,
     isolated: bool,
+    session: String,
 }
 
 fn parse_head(head: &str) -> Head {
@@ -241,6 +243,7 @@ fn parse_head(head: &str) -> Head {
         len: 0,
         auth: String::new(),
         isolated: false,
+        session: String::new(),
     };
     for line in lines {
         let line = line.trim_end();
@@ -256,6 +259,8 @@ fn parse_head(head: &str) -> Head {
             out.auth = v.trim().to_string();
         } else if name.eq_ignore_ascii_case(ISOLATED_HEADER) {
             out.isolated = v.trim() == "1";
+        } else if name.eq_ignore_ascii_case("session-id") {
+            out.session = v.trim().to_string();
         }
     }
     out
@@ -270,6 +275,7 @@ fn run_turn(
     bearer: &str,
     raw: &[u8],
     isolated: bool,
+    session: &str,
 ) -> Result<Vec<u8>, String> {
     let intent = intents
         .lock()
@@ -277,8 +283,11 @@ fn run_turn(
         .ok()
         .flatten()
         .ok_or_else(|| "relay intent expired".to_string())?;
-    let body: Value = serde_json::from_slice(raw)
+    let mut body: Value = serde_json::from_slice(raw)
         .map_err(|e| format!("relay body is not JSON ({} bytes): {e}", raw.len()))?;
+    if let Some(body) = body.as_object_mut() {
+        body.insert("host_session".to_string(), json!(session));
+    }
     // The effort rides inside the POST body's `reasoning` object —
     // `provider/chat` params have no effort field.
     let effort = body

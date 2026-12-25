@@ -77,7 +77,13 @@ fn reap_kills_dead_spent_and_cold_idle_sessions() {
     assert!(reapable(now, now - MIN, false, 0, true)); // dead wire
     assert!(reapable(now, now - MIN, false, MAX_FAILURES, false)); // budget spent
     // Past TTL and past the warm window: nothing left to warm.
-    assert!(reapable(now, now - WARM_WINDOW, false, 0, false));
+    assert!(reapable(
+        now,
+        now - (WARM_WINDOW + CACHE_LIFE),
+        false,
+        0,
+        false
+    ));
     // Past TTL and rate-limited: the limit made it unwarmable.
     assert!(reapable(now, now - (IDLE_TTL + MIN), true, 0, false));
     // Inside the warm window a live session survives past IDLE_TTL —

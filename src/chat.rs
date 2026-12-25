@@ -43,6 +43,7 @@ pub struct PreparedTurn {
     pub input: Vec<Value>,
     pub names: Vec<String>,
     pub native_model: String,
+    pub host_session: String,
 }
 
 /// Normalize a tool input schema: strip top-level `oneOf`/`allOf`/`anyOf`
@@ -369,6 +370,11 @@ pub fn prepare_turn(body: &Value, model: &str) -> Result<PreparedTurn, String> {
         input,
         names,
         native_model: crate::catalog::native_model(model)?,
+        host_session: body
+            .get("host_session")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
     })
 }
 

@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 pub const REFRESH_AFTER: Duration = Duration::from_secs(50 * 60);
 /// Stop warming a conversation this long after its last real turn.
 pub const WARM_WINDOW: Duration = Duration::from_secs(6 * 3600);
+pub(crate) const CACHE_LIFE: Duration = Duration::from_secs(3600);
 /// A session idle past this is swept — unless still warmable, i.e. its
 /// cache entry may yet be refreshed inside the warm window.
 pub(crate) const IDLE_TTL: Duration = Duration::from_secs(30 * 60);
@@ -78,8 +79,9 @@ pub(crate) fn refresh_due(
 
 /// The sweeper's kill rule: a dead wire (child exited or `gray` bridge
 /// gone), a spent failure budget, or idleness past [`IDLE_TTL`] with
-/// nothing left to warm — a warmable session survives the TTL because
-/// its refresh probes keep the cache entry it was kept alive for.
+/// nothing left to read — a session outlives the warm window by one
+/// [`CACHE_LIFE`], because the host compacts the chat just before the
+/// last refreshed entry lapses and that summary forks this session.
 pub(crate) fn reapable(
     now: Instant,
     last_used: Instant,
@@ -88,7 +90,8 @@ pub(crate) fn reapable(
     dead: bool,
 ) -> bool {
     dead || failures >= MAX_FAILURES || {
-        now.duration_since(last_used) > IDLE_TTL && !warm_eligible(now, last_used, rate_limited)
+        let idle = now.duration_since(last_used);
+        idle > IDLE_TTL && (rate_limited || idle >= WARM_WINDOW + CACHE_LIFE)
     }
 }
 

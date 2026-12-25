@@ -448,6 +448,8 @@ pub struct Record {
     /// records predating multi-account: the ambient home answers.
     #[serde(default)]
     pub home: String,
+    #[serde(default)]
+    pub host_session: String,
 }
 
 impl Record {
