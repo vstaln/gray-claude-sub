@@ -310,7 +310,8 @@ pub fn fork_at(sid: &str, home: Option<&Path>, marks: &[String]) -> Option<Resum
     }
     let (last, uuid) = end.filter(|_| missing.is_empty())?;
     let fork = new_uuid();
-    let body = lines[..=last].join("\n").replace(sid, &fork) + "\n";
+    let owner = |id: &str| format!("\"sessionId\":\"{id}\"");
+    let body = lines[..=last].join("\n").replace(&owner(sid), &owner(&fork)) + "\n";
     touch_ledger(&fork);
     write_atomic(
         &path.with_file_name(format!("{fork}.jsonl")),
