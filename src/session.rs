@@ -283,7 +283,7 @@ pub fn synthesize(frames: &[Value], home: Option<&Path>) -> Option<ResumePoint> 
     Some((sid, at))
 }
 
-pub fn fork_at(sid: &str, home: Option<&Path>, marks: &[String]) -> Option<ResumePoint> {
+pub fn fork_at(sid: &str, home: Option<&Path>, key: &str, marks: &[String]) -> Option<ResumePoint> {
     let path = session_file(sid, home)?;
     let text = std::fs::read_to_string(&path).ok()?;
     let lines: Vec<&str> = text.lines().collect();
@@ -298,7 +298,7 @@ pub fn fork_at(sid: &str, home: Option<&Path>, marks: &[String]) -> Option<Resum
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter_map(|b| b.get("tool_use_id").and_then(Value::as_str))
+            .filter_map(|b| b.get(key).and_then(Value::as_str))
             .collect();
         borne.extend(v.pointer("/message/id").and_then(Value::as_str));
         if borne.iter().any(|m| marks.iter().any(|k| k == m))
@@ -311,7 +311,10 @@ pub fn fork_at(sid: &str, home: Option<&Path>, marks: &[String]) -> Option<Resum
     let (last, uuid) = end.filter(|_| missing.is_empty())?;
     let fork = new_uuid();
     let owner = |id: &str| format!("\"sessionId\":\"{id}\"");
-    let body = lines[..=last].join("\n").replace(&owner(sid), &owner(&fork)) + "\n";
+    let body = lines[..=last]
+        .join("\n")
+        .replace(&owner(sid), &owner(&fork))
+        + "\n";
     touch_ledger(&fork);
     write_atomic(
         &path.with_file_name(format!("{fork}.jsonl")),

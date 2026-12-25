@@ -2189,13 +2189,15 @@ pub fn run_isolated(
     Ok(lines)
 }
 
+const TRANSCRIPT_WAIT: Duration = Duration::from_secs(1);
+
 fn fork_conversation(
     turn: &PreparedTurn,
     effort: Option<&str>,
     home: Option<&Path>,
 ) -> Option<(ResumePoint, Vec<Value>)> {
     let history = &turn.input[..turn.input.len().checked_sub(1)?];
-    let sid = {
+    let (sid, delivered) = {
         let pool = locked_pool();
         let live = pool.live.iter().map(|s| {
             (
@@ -2227,35 +2229,57 @@ fn fork_conversation(
                     && h.as_deref() == home
                     && shared > 0
                     && absorbed[..shared] == history[..shared]
-                    && history[shared..].iter().all(assistant_side)
+                    && !history[shared..]
+                        .iter()
+                        .skip_while(|item| assistant_side(item))
+                        .any(assistant_side)
             })
             .max_by_key(|(.., absorbed)| absorbed.len().min(history.len()))
-            .map(|(sid, ..)| sid.clone())?
+            .map(|(sid, .., absorbed)| {
+                let shared = absorbed.len().min(history.len());
+                (sid.clone(), history[shared..].iter().all(assistant_side))
+            })?
     };
     let (last, earlier) = turn.frames.split_last()?;
-    let (results, rest): (Vec<Value>, Vec<Value>) = last
-        .pointer("/message/content")
-        .and_then(Value::as_array)?
+    let content = last.pointer("/message/content").and_then(Value::as_array)?;
+    let calls: Vec<String> = content
         .iter()
-        .cloned()
-        .partition(|b| b["type"] == "tool_result");
-    let marks: Vec<String> = if results.is_empty() {
-        vec![
-            earlier
-                .last()?
-                .pointer("/message/id")?
-                .as_str()?
-                .to_string(),
-        ]
-    } else {
-        results
+        .filter(|b| b["type"] == "tool_result")
+        .filter_map(|b| b["tool_use_id"].as_str().map(str::to_string))
+        .collect();
+    let tail = |keep_results: bool| {
+        let blocks: Vec<&Value> = content
             .iter()
-            .filter_map(|r| r["tool_use_id"].as_str().map(str::to_string))
-            .collect()
+            .filter(|b| keep_results || b["type"] != "tool_result")
+            .collect();
+        vec![json!({"type": "user", "message": {"role": "user", "content": blocks}})]
     };
-    let at = session::fork_at(&sid, home, &marks)?;
-    let tail = json!({"type": "user", "message": {"role": "user", "content": rest}});
-    Some((at, vec![tail]))
+    let marks = match calls.is_empty() {
+        true => {
+            vec![
+                earlier
+                    .last()?
+                    .pointer("/message/id")?
+                    .as_str()?
+                    .to_string(),
+            ]
+        }
+        false => calls,
+    };
+    let key = match delivered {
+        true => "tool_use_id",
+        false => "id",
+    };
+    let written_by = Instant::now() + TRANSCRIPT_WAIT;
+    loop {
+        if let Some(at) = session::fork_at(&sid, home, key, &marks) {
+            return Some((at, tail(!delivered)));
+        }
+        if Instant::now() >= written_by {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Where a side request's history ends and its own tail begins: after the
