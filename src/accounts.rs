@@ -789,6 +789,7 @@ fn iso_epoch(text: &str) -> Option<i64> {
         if !(digit(i) && digit(i + 1) && digit(i + 2) && digit(i + 3))
             || b.get(i + 4) != Some(&b'-')
             || b.get(i + 7) != Some(&b'-')
+            || !text.is_char_boundary(i + 10)
         {
             continue;
         }
