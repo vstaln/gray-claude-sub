@@ -232,11 +232,12 @@ struct Busy {
     effort: Option<String>,
     home: Option<PathBuf>,
     absorbed: Vec<Value>,
+    answering: bool,
     at: Instant,
 }
 
 /// Snapshot a checked-out session for the `busy` list.
-fn busy_entry(s: &LiveSession, absorbed: Vec<Value>) -> Busy {
+fn busy_entry(s: &LiveSession, absorbed: Vec<Value>, answering: bool) -> Busy {
     Busy {
         pid: s.pid,
         sid: s.sid.clone(),
@@ -245,6 +246,7 @@ fn busy_entry(s: &LiveSession, absorbed: Vec<Value>) -> Busy {
         effort: s.effort.clone(),
         home: s.home.clone(),
         absorbed,
+        answering,
         at: Instant::now(),
     }
 }
@@ -493,6 +495,7 @@ fn take(
     home: Option<&Path>,
 ) -> (Option<(LiveSession, usize, bool)>, &'static str) {
     let wait_deadline = (Instant::now() + KEEPALIVE_WAIT).min(deadline);
+    let forks = isolated_split(&turn.frames) > 0;
     let mut dead = Vec::new();
     let result = {
         let mut pool = locked_pool();
@@ -506,7 +509,7 @@ fn take(
                     // return it (its reply may arrive undelivered and
                     // still answer warm) instead of cold-starting and
                     // re-billing the transcript.
-                    pool.busy.push(busy_entry(&s, turn.input.clone()));
+                    pool.busy.push(busy_entry(&s, turn.input.clone(), true));
                     break (Some((s, delta_at, undelivered)), "reuse");
                 }
                 Err(reason) => reason,
@@ -517,6 +520,7 @@ fn take(
                     && b.effort.as_deref() == effort
                     && b.home.as_deref() == home
                     && could_continue(&b.absorbed, &turn.input)
+                    && !(b.answering && forks && b.absorbed.len() < turn.input.len())
             });
             let left = wait_deadline.saturating_duration_since(Instant::now());
             if !warming || SHUTDOWN.load(Ordering::Relaxed) {
@@ -581,7 +585,7 @@ pub(crate) fn take_refresh_candidate() -> Option<LiveSession> {
         )
     })?;
     let s = pool.live.remove(i);
-    pool.busy.push(busy_entry(&s, s.absorbed.clone()));
+    pool.busy.push(busy_entry(&s, s.absorbed.clone(), false));
     Some(s)
 }
 
@@ -1878,7 +1882,7 @@ fn spawn_conversation(
     let out = spawn_conversation_tiered(turn, tools, effort, deadline, home)?;
     locked_pool()
         .busy
-        .push(busy_entry(&out.0, turn.input.clone()));
+        .push(busy_entry(&out.0, turn.input.clone(), true));
     Ok(out)
 }
 
@@ -1900,9 +1904,11 @@ fn spawn_conversation_tiered(
         let tail = &frames[split..];
         // Lazily: synthesize writes a transcript file only when the stored
         // point is absent or the resume was refused.
+        let forked = || fork_conversation(turn, effort, home, true).map(|(at, _)| at);
         let stored = || session::lookup(prev, home);
         let synthetic = || session::synthesize(history, home);
         for at in [
+            &forked as &dyn Fn() -> Option<ResumePoint>,
             &stored as &dyn Fn() -> Option<ResumePoint>,
             &synthetic as &dyn Fn() -> Option<ResumePoint>,
         ] {
@@ -1943,6 +1949,31 @@ fn spawn_live_retried(
             spawn_live(turn, tools, effort, resume, tail, deadline, home)
         }
         r => r,
+    }
+}
+
+fn record_calls(turn: &PreparedTurn, s: &LiveSession, lines: &[Value]) {
+    let answered = lines
+        .iter()
+        .filter(|v| v.get("type").and_then(Value::as_str) == Some("assistant"));
+    if let Some(uuid) = answered.clone().last().and_then(|v| v["uuid"].as_str()) {
+        let mut convo = turn.frames.clone();
+        convo.extend(
+            answered.map(|v| json!({"type": "assistant", "message": v["message"].clone()})),
+        );
+        session::save_record(
+            chat::resume_key(turn, &turn.system, &convo),
+            &session::Record {
+                sid: s.sid.clone(),
+                uuid: uuid.to_string(),
+                home: s
+                    .home
+                    .as_ref()
+                    .map(|h| h.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                ..Default::default()
+            },
+        );
     }
 }
 
@@ -2144,7 +2175,7 @@ pub fn run_isolated(
     let home = home.as_deref();
     let deadline = Instant::now() + timeout;
     let split = isolated_split(&turn.frames);
-    let forked = fork_conversation(&turn, effort, home);
+    let forked = fork_conversation(&turn, effort, home, false);
     let (history, tail) = match forked {
         Some((at, tail)) => (Some(at), tail),
         None => (
@@ -2195,6 +2226,7 @@ fn fork_conversation(
     turn: &PreparedTurn,
     effort: Option<&str>,
     home: Option<&Path>,
+    resend_results: bool,
 ) -> Option<(ResumePoint, Vec<Value>)> {
     let history = &turn.input[..turn.input.len().checked_sub(1)?];
     let (sid, delivered) = {
@@ -2237,7 +2269,8 @@ fn fork_conversation(
             .max_by_key(|(.., absorbed)| absorbed.len().min(history.len()))
             .map(|(sid, .., absorbed)| {
                 let shared = absorbed.len().min(history.len());
-                (sid.clone(), history[shared..].iter().all(assistant_side))
+                let delivered = history[shared..].iter().all(assistant_side);
+                (sid.clone(), delivered && !resend_results)
             })?
     };
     let (last, earlier) = turn.frames.split_last()?;
@@ -2401,6 +2434,7 @@ fn run_turn_once(
     }
     if term_is_calls {
         s.absorb(&turn, &lines, applied_to);
+        record_calls(&turn, &s, &lines);
         give_back(s);
         return Ok(lines);
     }
@@ -2467,6 +2501,7 @@ fn finish_spawn(
         }
         Term::Calls => {
             s.absorb(turn, &lines, turn.input.len());
+            record_calls(turn, &s, &lines);
             give_back(s);
             Ok(lines)
         }
