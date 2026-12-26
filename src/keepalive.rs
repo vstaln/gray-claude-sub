@@ -33,7 +33,8 @@ use std::time::{Duration, Instant};
 /// far enough that [`POLL`] jitter can't overshoot the TTL.
 pub const REFRESH_AFTER: Duration = Duration::from_secs(50 * 60);
 /// Stop warming a conversation this long after its last real turn.
-pub const WARM_WINDOW: Duration = Duration::from_secs(6 * 3600);
+pub const WARM_WINDOW: Duration = Duration::from_secs(2 * 3600);
+pub(crate) const CACHE_LIFE: Duration = Duration::from_secs(3600);
 /// A session idle past this is swept — unless still warmable, i.e. its
 /// cache entry may yet be refreshed inside the warm window.
 pub(crate) const IDLE_TTL: Duration = Duration::from_secs(30 * 60);
@@ -45,8 +46,10 @@ const POLL: Duration = Duration::from_secs(60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Consecutive probe failures before a session stops being warmed.
 pub(crate) const MAX_FAILURES: u32 = 3;
-/// The probe prompt: one character — the cheapest cache-touching query.
-pub(crate) const PROMPT: &str = ".";
+/// The probe prompt. It says what it is: a bare "." read as the user's
+/// message, so the model reached for tools and every refusal cost a
+/// second read of the whole conversation.
+pub(crate) const PROMPT: &str = "[Automatic keepalive, not a message from the user. Do no work and call no tools. Reply with exactly: ok]";
 
 /// Whether a session's cache entry is still worth renewing: inside the
 /// warm window since its last real turn, and not sitting out a rate
@@ -78,8 +81,9 @@ pub(crate) fn refresh_due(
 
 /// The sweeper's kill rule: a dead wire (child exited or `gray` bridge
 /// gone), a spent failure budget, or idleness past [`IDLE_TTL`] with
-/// nothing left to warm — a warmable session survives the TTL because
-/// its refresh probes keep the cache entry it was kept alive for.
+/// nothing left to read — a session outlives the warm window by one
+/// [`CACHE_LIFE`], because the host compacts the chat just before the
+/// last refreshed entry lapses and that summary forks this session.
 pub(crate) fn reapable(
     now: Instant,
     last_used: Instant,
@@ -88,7 +92,8 @@ pub(crate) fn reapable(
     dead: bool,
 ) -> bool {
     dead || failures >= MAX_FAILURES || {
-        now.duration_since(last_used) > IDLE_TTL && !warm_eligible(now, last_used, rate_limited)
+        let idle = now.duration_since(last_used);
+        idle > IDLE_TTL && (rate_limited || idle >= WARM_WINDOW + CACHE_LIFE)
     }
 }
 

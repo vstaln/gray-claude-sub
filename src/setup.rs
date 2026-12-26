@@ -6,7 +6,9 @@
 //! the local credential store. Anything unexpected degrades to `Unknown`
 //! rather than failing setup.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 /// `claude` is missing (or not on PATH): install hint, never a spawn panic.
 pub const INSTALL_HINT: &str = "`claude` not found on PATH. Install it with \
@@ -65,6 +67,33 @@ pub fn auth_status(home: Option<&std::path::Path>) -> Option<serde_json::Value> 
     }
 }
 
+/// [`auth_status`], reusing a signed-in answer while the home's credential
+/// file is unchanged: the probe starts the whole CLI, and every login,
+/// logout and account switch rewrites that file. A home with no readable
+/// file (a keychain login) is probed every time.
+pub fn known_status(home: Option<&std::path::Path>) -> Option<serde_json::Value> {
+    type Known = HashMap<(String, Option<PathBuf>), ((u64, u64), serde_json::Value)>;
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+    let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (resolve_command()?, home.map(std::path::Path::to_path_buf));
+    let stamp = crate::live::cred_stamp(home);
+    if let Some(stamp) = stamp
+        && let Some((seen, said)) = known().get_or_insert_default().get(&key)
+        && *seen == stamp
+    {
+        return Some(said.clone());
+    }
+    let said = auth_status(home)?;
+    if let Some(stamp) = stamp
+        && said.get("loggedIn").and_then(serde_json::Value::as_bool) == Some(true)
+    {
+        known()
+            .get_or_insert_default()
+            .insert(key, (stamp, said.clone()));
+    }
+    Some(said)
+}
+
 /// Probe login state with the CLI's offline `auth status`: no network, no
 /// browser, no window. Anything unexpected is `Unknown` (which never
 /// blocks a turn); `home` scopes the probe to one credential home.
@@ -72,7 +101,7 @@ pub fn probe_login(home: Option<&std::path::Path>) -> LoginState {
     if resolve_command().is_none() || conflicting_env().is_some() {
         return LoginState::Unknown;
     }
-    match auth_status(home) {
+    match known_status(home) {
         Some(v) if v.get("loggedIn").and_then(serde_json::Value::as_bool) == Some(true) => {
             LoginState::LoggedIn
         }

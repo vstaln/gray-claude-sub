@@ -538,10 +538,7 @@ fn result(extra: Value) -> Value {
 }
 
 #[test]
-fn fold_emits_carrier_without_reasoning_deltas() {
-    // Claude surfaces no reasoning traces: thinking stays inside the
-    // native carrier — no reasoning_summary_text.delta — while the
-    // encrypted carrier item still reaches the host for replay.
+fn fold_emits_thinking_and_carrier() {
     let lines = vec![
         json!({"type": "assistant", "message": {"role": "assistant",
             "content": [
@@ -553,7 +550,8 @@ fn fold_emits_carrier_without_reasoning_deltas() {
     let say: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
     let (sse, _, _, _, _, _) = fold_lines(&lines, &[], &say).unwrap();
     let s = String::from_utf8(sse).unwrap();
-    assert!(!s.contains("reasoning_summary_text"), "{s}");
+    assert!(s.contains("reasoning_summary_text"), "{s}");
+    assert!(s.contains("\"delta\":\"hmm\""), "{s}");
     assert!(s.contains("\"type\":\"reasoning\""), "{s}");
     assert!(s.contains("encrypted_content"), "{s}");
 }

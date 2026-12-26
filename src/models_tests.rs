@@ -221,14 +221,15 @@ fn catalog_lists_routes_with_windows_and_their_efforts() {
     assert!(got.models.iter().any(|m| m.id == "claude-sonnet-9-9[1m]"));
     // A route carries its model's tiers; a model the page names none for
     // offers none, and a `[1m]` route inherits its model's tiers.
-    assert_eq!(sonnet.reasoning_efforts, EFFORTS);
+    let offered = [EFFORTS, &[crate::live::ULTRA]].concat();
+    assert_eq!(sonnet.reasoning_efforts, offered);
     assert_eq!(haiku.reasoning_efforts, Vec::<String>::new());
     let sonnet_1m = got
         .models
         .iter()
         .find(|m| m.id == "claude-sonnet-9-9[1m]")
         .expect("1M route in catalog");
-    assert_eq!(sonnet_1m.reasoning_efforts, EFFORTS);
+    assert_eq!(sonnet_1m.reasoning_efforts, offered);
 }
 
 #[tokio::test]

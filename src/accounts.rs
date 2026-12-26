@@ -8,9 +8,11 @@
 //! `accounts` list) the plugin serves the ambient login exactly as
 //! before — zero-config back-compat.
 //!
-//! Selection is per `provider/chat` turn: `fill_first` (the default)
-//! takes the first non-cooled account in file order; `least_used` takes
-//! the non-cooled account with the oldest `last_used_at`. `account use`
+//! Selection is per `provider/chat` turn: `auto` (the default) stays on
+//! the account in use, so its prompt cache keeps working, until a usage
+//! window is nearly full, then takes the one with room whose week resets
+//! soonest; `fill_first` takes the first non-cooled account in file
+//! order; `least_used` takes the one with the oldest `last_used_at`. `account use`
 //! pins a label: a usable pinned account always serves, else the
 //! strategy picks among the rest.
 //!
@@ -39,6 +41,7 @@ const SOLE_CAP: u64 = 60;
 /// Sanity bound on a parsed reset hint (weekly windows reset within a
 /// week; a bogus parse must not bench an account forever).
 const MAX_RESET: u64 = 8 * 24 * 3600;
+const NEARLY_FULL: f64 = 97.0;
 
 /// One credential home in the pool. `home` is the `CLAUDE_CONFIG_DIR`
 /// the spawned `claude` child gets (empty = the ambient login, spawned
@@ -72,6 +75,8 @@ pub enum Health {
     Cooling {
         until: u64,
         reason: String,
+        #[serde(default)]
+        since: u64,
     },
     AuthFailed {
         until: u64,
@@ -88,8 +93,9 @@ pub enum Health {
 #[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Debug)]
 #[serde(rename_all = "snake_case")]
 enum Strategy {
-    LeastUsed,
     #[default]
+    Auto,
+    LeastUsed,
     #[serde(other)]
     FillFirst,
 }
@@ -97,6 +103,7 @@ enum Strategy {
 impl Strategy {
     fn name(self) -> &'static str {
         match self {
+            Strategy::Auto => "auto",
             Strategy::FillFirst => "fill_first",
             Strategy::LeastUsed => "least_used",
         }
@@ -146,7 +153,11 @@ impl Account {
         self.health = if auth {
             Health::AuthFailed { until, msg }
         } else {
-            Health::Cooling { until, reason: msg }
+            Health::Cooling {
+                until,
+                reason: msg,
+                since: 0,
+            }
         };
     }
 }
@@ -309,7 +320,11 @@ fn transition(h: &Health, outcome: &Outcome, now: u64, lone: bool) -> Health {
     if auth {
         Health::AuthFailed { until, msg }
     } else {
-        Health::Cooling { until, reason: msg }
+        Health::Cooling {
+            until,
+            reason: msg,
+            since: now,
+        }
     }
 }
 
@@ -326,10 +341,16 @@ const MAX_SESSION_COOL: u64 = 1800;
 /// longer than half an hour — the next attempt re-checks.
 fn heal_cooling(store: &mut Store, now: u64) {
     for a in store.accounts.iter_mut() {
-        let Health::Cooling { until, reason } = current(a, now) else {
+        let Health::Cooling {
+            until,
+            reason,
+            since,
+        } = current(a, now)
+        else {
             continue;
         };
         if let Some((limits, fetched)) = crate::usage::cached(&a.label)
+            && fetched > since
             && now.saturating_sub(fetched) < 15 * 60
             && let Some(ws) = limits.get("windows").and_then(Value::as_array)
         {
@@ -357,6 +378,7 @@ fn heal_cooling(store: &mut Store, now: u64) {
                 a.health = Health::Cooling {
                     until: r as u64,
                     reason: reason.clone(),
+                    since,
                 };
                 continue;
             }
@@ -367,6 +389,7 @@ fn heal_cooling(store: &mut Store, now: u64) {
             a.health = Health::Cooling {
                 until: now + MAX_SESSION_COOL,
                 reason: reason.clone(),
+                since,
             };
         }
     }
@@ -406,21 +429,34 @@ fn pick_of(a: &Account) -> Pick {
     }
 }
 
+static CHAT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn for_chat(params: &Value) {
+    let label = params.get("account").and_then(Value::as_str);
+    *CHAT.lock().unwrap_or_else(|e| e.into_inner()) = label.map(str::to_string);
+}
+
+fn wanted(selected: Option<&str>) -> Vec<String> {
+    let chat = CHAT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    chat.into_iter()
+        .chain(selected.map(str::to_string))
+        .collect()
+}
+
 fn serve(store: &Store) -> Serving {
     if store.accounts.is_empty() {
         return Serving::Ambient;
     }
     let now = now_secs();
     // A usable pinned account always serves.
-    if let Some(sel) = store.selected.as_deref()
-        && let Some(a) = store
-            .accounts
-            .iter()
-            .find(|a| a.label == sel && usable(a, now))
-    {
-        return Serving::Account(pick_of(a));
+    for sel in wanted(store.selected.as_deref()) {
+        let mut accounts = store.accounts.iter();
+        if let Some(a) = accounts.find(|a| a.label == sel && usable(a, now)) {
+            return Serving::Account(pick_of(a));
+        }
     }
     let next = match store.strategy {
+        Strategy::Auto => roomiest(store, now),
         Strategy::LeastUsed => store
             .accounts
             .iter()
@@ -457,6 +493,52 @@ fn serve(store: &Store) -> Serving {
             crate::session::iso_timestamp(UNIX_EPOCH + Duration::from_secs(until)),
         ),
     }
+}
+
+fn windows(label: &str, now: u64) -> Vec<(bool, f64, i64)> {
+    let limits = crate::usage::cached(label).map(|(limits, _)| limits);
+    let listed = limits
+        .as_ref()
+        .and_then(|l| l.get("windows")?.as_array().cloned());
+    listed
+        .into_iter()
+        .flatten()
+        .filter_map(|w| {
+            let weekly = match w.get("id")?.as_str()? {
+                "five_hour" => false,
+                "seven_day" => true,
+                _ => return None,
+            };
+            let resets = w
+                .get("resets_at")
+                .and_then(Value::as_str)
+                .and_then(iso_epoch)
+                .filter(|at| *at > now as i64)?;
+            Some((weekly, w.get("used_percent")?.as_f64()?, resets))
+        })
+        .collect()
+}
+
+fn roomiest(store: &Store, now: u64) -> Option<&Account> {
+    let roomy = |a: &&Account| {
+        let mut windows = windows(&a.label, now).into_iter();
+        windows.all(|(_, used, _)| used < NEARLY_FULL)
+    };
+    let expires = |a: &&Account| {
+        let weekly = windows(&a.label, now).into_iter().find(|w| w.0);
+        weekly.map_or(i64::MAX, |(_, _, resets)| resets)
+    };
+    let able = || store.accounts.iter().filter(|a| usable(a, now));
+    let current = store
+        .accounts
+        .iter()
+        .max_by_key(|a| a.last_used_at)
+        .filter(|a| usable(a, now));
+    current
+        .filter(roomy)
+        .or_else(|| able().filter(roomy).min_by_key(expires))
+        .or(current)
+        .or_else(|| able().next())
 }
 
 /// The account a turn would use — read-only (no use recorded). Probes
@@ -541,7 +623,7 @@ fn check_account(p: &Pick) -> Result<bool, String> {
     else {
         return Ok(false);
     };
-    let Some(st) = crate::setup::auth_status(p.home.as_deref()) else {
+    let Some(st) = crate::setup::known_status(p.home.as_deref()) else {
         return Ok(false);
     };
     let home = home_text(p.home.as_deref().unwrap_or(Path::new("")));
@@ -725,6 +807,7 @@ fn iso_epoch(text: &str) -> Option<i64> {
         if !(digit(i) && digit(i + 1) && digit(i + 2) && digit(i + 3))
             || b.get(i + 4) != Some(&b'-')
             || b.get(i + 7) != Some(&b'-')
+            || !text.is_char_boundary(i + 10)
         {
             continue;
         }
@@ -790,7 +873,7 @@ fn iso_epoch(text: &str) -> Option<i64> {
 /// Honor an upstream-provided reset hint: `Retry-After`/retry-in
 /// seconds, `resets in <duration>`, or `resets at <datetime>`.
 fn parse_retry_after(msg: &str) -> Option<Duration> {
-    let low = msg.to_lowercase();
+    let low = msg.to_ascii_lowercase();
     for key in ["retry-after", "retry after"] {
         if let Some(i) = low.find(key)
             && let Some(d) = dur_prefix(low[i + key.len()..].trim_start_matches([':', '=']))
@@ -832,7 +915,7 @@ claude-sub account — multiple Claude logins behind one provider.
   claude-sub account remove [--keep] <label>       drop an account (+its managed home)
   claude-sub account reset [<label>|--all]       forget cached cooldowns and let
                                                   the next turn re-probe usage
-  claude-sub account strategy <fill_first|least_used>
+  claude-sub account strategy <auto|fill_first|least_used>
                                                   pick order among usable accounts
   claude-sub account status                        which account serves now
   claude-sub account usage [<label>]               quota windows per account, or one (--json)
@@ -907,8 +990,10 @@ fn store_json(store: &Store) -> Result<String, String> {
         "plugin": crate::manifest::PLUGIN_NAME,
         "provider": crate::manifest::PROVIDER_ID,
         "strategy": store.strategy.name(),
+        "strategies": ["auto", "fill_first", "least_used"],
         "selected": store.selected,
         "ambient": store.accounts.is_empty(),
+        "per_chat": true,
         "accounts": accounts,
         "serving": serving,
     }))
@@ -1277,11 +1362,12 @@ fn cmd_strategy(args: &[String], json: bool) -> Result<String, String> {
             }
             return Ok(format!("strategy: {cur}"));
         }
+        Some("auto") => Strategy::Auto,
         Some("fill_first") => Strategy::FillFirst,
         Some("least_used") => Strategy::LeastUsed,
         Some(other) => {
             return Err(format!(
-                "unknown strategy {other:?} — fill_first or least_used"
+                "unknown strategy {other:?} — auto, fill_first or least_used"
             ));
         }
     };
@@ -1379,7 +1465,7 @@ fn cmd_list(json: bool) -> Result<String, String> {
         out.push_str(&account_line(a, now, &store.selected));
         out.push('\n');
     }
-    out.push_str("`use` pins *; fill_first order is file order.");
+    out.push_str("`use` pins *; `use --clear` goes back to the strategy.");
     Ok(out)
 }
 

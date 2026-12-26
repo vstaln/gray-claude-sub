@@ -43,6 +43,7 @@ pub struct PreparedTurn {
     pub input: Vec<Value>,
     pub names: Vec<String>,
     pub native_model: String,
+    pub host_session: String,
 }
 
 /// Normalize a tool input schema: strip top-level `oneOf`/`allOf`/`anyOf`
@@ -111,19 +112,32 @@ pub(crate) fn text_of(blocks: &Value) -> String {
     }
 }
 
-/// Anthropic image blocks for the `input_image` data-URL parts in `blocks`.
-pub(crate) fn images_of(blocks: &Value) -> Vec<Value> {
+/// Anthropic image and document blocks for the `input_image` and
+/// `input_file` data-URL parts in `blocks`.
+pub(crate) fn media_of(blocks: &Value) -> Vec<Value> {
     let Value::Array(arr) = blocks else {
         return Vec::new();
     };
     arr.iter()
-        .filter(|b| b.get("type").and_then(Value::as_str) == Some("input_image"))
-        .filter_map(|b| b.get("image_url").and_then(Value::as_str))
-        .filter_map(|u| u.strip_prefix("data:")?.split_once(";base64,"))
-        .map(|(mt, data)| {
-            json!({"type": "image", "source": {"type": "base64", "media_type": mt, "data": data}})
+        .filter_map(|b| {
+            let (kind, url) = match b.get("type").and_then(Value::as_str)? {
+                "input_image" => ("image", b.get("image_url")?),
+                "input_file" => ("document", b.get("file_data")?),
+                _ => return None,
+            };
+            let (mt, data) = url
+                .as_str()?
+                .strip_prefix("data:")?
+                .split_once(";base64,")?;
+            Some(
+                json!({"type": kind, "source": {"type": "base64", "media_type": mt, "data": data}}),
+            )
         })
         .collect()
+}
+
+pub fn flag_as_error(text: &str) -> bool {
+    text.starts_with("Error: ") && text.encode_utf16().count() <= 10_000
 }
 
 /// Kind of a Responses input item: the `type` field, or "message" for the
@@ -246,7 +260,7 @@ pub fn prepare_turn(body: &Value, model: &str) -> Result<PreparedTurn, String> {
                     if !text.is_empty() {
                         blocks.push(json!({"type": "text", "text": text}));
                     }
-                    blocks.extend(images_of(&content));
+                    blocks.extend(media_of(&content));
                     if blocks.is_empty() {
                         continue;
                     }
@@ -319,7 +333,7 @@ pub fn prepare_turn(body: &Value, model: &str) -> Result<PreparedTurn, String> {
                 } else {
                     text
                 };
-                let block = json!({"type": "tool_result", "tool_use_id": id, "content": text, "is_error": false});
+                let block = json!({"type": "tool_result", "tool_use_id": id, "content": text, "is_error": flag_as_error(&text)});
                 if let Some(last) = frames.last_mut()
                     && last.get("type").and_then(Value::as_str) == Some("user")
                     && let Some(arr) = last
@@ -360,6 +374,11 @@ pub fn prepare_turn(body: &Value, model: &str) -> Result<PreparedTurn, String> {
         input,
         names,
         native_model: crate::catalog::native_model(model)?,
+        host_session: body
+            .get("host_session")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
     })
 }
 
@@ -750,6 +769,7 @@ pub fn fold_lines(
     let mut text = String::new();
     let mut calls: Vec<(String, String, String)> = Vec::new();
     let mut natives: Vec<Value> = Vec::new();
+    let mut thoughts: Vec<String> = Vec::new();
     // Usage reports ride `message.usage` on assistant events and `usage`
     // on `result`; both write the same slot so the last report in stream
     // order wins. The ordering is load-bearing: a settled turn ends on
@@ -825,11 +845,13 @@ pub fn fold_lines(
                                         push_text(&mut text, t);
                                     }
                                 }
-                                // Thinking stays inside the native carrier:
-                                // Claude surfaces no reasoning traces, so
-                                // the host must not either. The signed blocks
-                                // still round-trip for replay via `natives`.
-                                Some("thinking") => {}
+                                Some("thinking") => {
+                                    let t = b.get("thinking").and_then(Value::as_str);
+                                    let t = t.unwrap_or("").trim().to_string();
+                                    if !t.is_empty() && !thoughts.contains(&t) {
+                                        thoughts.push(t);
+                                    }
+                                }
                                 Some("tool_use") => {
                                     let id = b
                                         .get("id")
@@ -903,6 +925,13 @@ pub fn fold_lines(
     }
     // Finalize: one function_call + completed function_call_output per call,
     // reasoning carrier for the next turn, then response.completed.
+    if !thoughts.is_empty() {
+        emit(
+            &mut sse,
+            &json!({"type": "response.reasoning_summary_text.delta", "output_index": 0,
+                "item_id": "rs_native", "delta": thoughts.join("\n\n")}),
+        );
+    }
     let mut item_id = 0;
     for (id, name, args) in &calls {
         item_id += 1;

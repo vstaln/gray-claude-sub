@@ -10,7 +10,7 @@
   <img alt="rust" src="https://img.shields.io/badge/built%20with-rust-orange.svg">
 </p>
 
-`gray-claude-sub` drives the official `claude` CLI fully inert (`--tools ''`, no MCP servers, no slash commands, `dontAsk`, no session persistence) as a request-scoped model provider. Gray owns the agent loop, tools, approvals, and compaction — Claude only answers.
+`gray-claude-sub` drives the official `claude` CLI as a request-scoped model provider, with Claude's own tools and slash commands turned off (`dontAsk`, only Gray's tools offered). Gray owns the agent loop, tools, approvals, and compaction — Claude only answers.
 
 ---
 
@@ -89,7 +89,7 @@ gray -m claude-sub/sonnet -p "Review this codebase"
 
 Routes and context windows come from Anthropic's public models page, `https://platform.claude.com/docs/en/models/overview.md`, read with no credentials. Each successful parse is cached in `$GRAY_HOME/claude-sub/models-cache.json` (default `~/.gray/claude-sub/models-cache.json`) and answers when the page can't be fetched or parsed. With no cache, the model list says why it can't be listed.
 
-The page gives no context window for legacy models, so they get no `[1m]` route. It states no effort levels, so no model offers reasoning-effort levels. Set `CLAUDE_SUB_MODELS_URL` to read the page from another URL.
+The page gives no context window for legacy models, so they get no `[1m]` route. A model whose `Default effort` cell names a tier offers effort levels from low to max, plus Ultra. Set `CLAUDE_SUB_MODELS_URL` to read the page from another URL.
 
 ---
 

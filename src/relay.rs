@@ -2,8 +2,8 @@
 //! Port of the Hermes DirectSDK `admission.py`
 //! (NousResearch/hermes-plugin-claude-subscription-directsdk, MIT).
 //!
-//! Per chat turn the sidecar opens a loopback HTTP server and hands the
-//! host a per-turn relay URL + bearer. The host POSTs its standard
+//! The sidecar runs one loopback HTTP server and hands the host a
+//! per-turn relay URL + bearer. The host POSTs its standard
 //! Responses body there; the relay admits exactly ONE request (anything
 //! past it gets 400 `ADMISSION_CONSUMED`), translates it to native frames,
 //! spawns `claude` (which makes exactly one upstream request on its own),
@@ -20,7 +20,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -44,39 +43,40 @@ pub struct RelayIntent {
 
 pub type Intents = Arc<Mutex<HashMap<String, RelayIntent>>>;
 
-/// Start the per-turn relay server. Returns the loopback port + handle.
-/// The admitted POST does the whole turn synchronously; the server stays
-/// open afterwards only to answer 400s to anything past the single
-/// admission (native retries must see denial, not a hang).
-pub fn start_turn_server(
-    intents: Intents,
-    bearer: String,
-) -> Result<(u16, std::thread::JoinHandle<()>), String> {
+/// The loopback port of the one relay server this process runs, started on
+/// first use. A bearer is good for one request: admission takes its intent
+/// out of the map, so a retry of a used bearer is denied, not hung.
+pub fn port(intents: &Intents) -> Result<u16, String> {
+    static PORT: Mutex<Option<u16>> = Mutex::new(None);
+    let mut port = PORT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(port) = *port {
+        return Ok(port);
+    }
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("relay bind: {e}"))?;
-    let port = listener
+    let bound = listener
         .local_addr()
         .map_err(|e| format!("relay addr: {e}"))?
         .port();
-    let used = Arc::new(AtomicBool::new(false));
-    let handle = std::thread::spawn(move || serve(listener, intents, bearer, used));
-    Ok((port, handle))
+    let intents = intents.clone();
+    std::thread::spawn(move || serve(listener, intents));
+    *port = Some(bound);
+    Ok(bound)
 }
 
 const MAX_BODY: usize = 256 << 20;
 
-fn serve(listener: TcpListener, intents: Intents, bearer: String, used: Arc<AtomicBool>) {
+fn serve(listener: TcpListener, intents: Intents) {
     for stream in listener.incoming() {
-        let Ok(mut s) = stream else { continue };
-        handle_conn(&mut s, &intents, &bearer, &used);
+        let Ok(mut s) = stream else {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        let intents = intents.clone();
+        std::thread::spawn(move || handle_conn(&mut s, &intents));
     }
 }
 
-fn handle_conn(
-    s: &mut std::net::TcpStream,
-    intents: &Intents,
-    bearer: &str,
-    used: &Arc<AtomicBool>,
-) {
+fn handle_conn(s: &mut std::net::TcpStream, intents: &Intents) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(330)));
     let mut buf = vec![0u8; 65536];
     let mut head = Vec::new();
@@ -98,6 +98,7 @@ fn handle_conn(
         len,
         auth,
         isolated,
+        session,
     } = parse_head(&String::from_utf8_lossy(&head));
     let header_end = head
         .windows(4)
@@ -113,14 +114,15 @@ fn handle_conn(
         }
         body.extend_from_slice(&buf[..n]);
     }
-    let ok_path = request_line.starts_with("POST /relay/")
-        && request_line.contains("/responses")
-        && request_line.contains(bearer);
-    let ok_bearer = auth == format!("Bearer {bearer}");
-    if !ok_path || !ok_bearer {
+    let bearer = request_line
+        .strip_prefix("POST /relay/")
+        .and_then(|rest| rest.split_once("/responses"))
+        .map(|(bearer, _)| bearer)
+        .filter(|bearer| auth.strip_prefix("Bearer ") == Some(*bearer));
+    let Some(bearer) = bearer else {
         write_resp(s, 404, b"not found");
         return;
-    }
+    };
     if len > MAX_BODY || body.len() < len {
         let body = json!({"type": "error", "error": {
             "type": "invalid_request_error",
@@ -133,25 +135,22 @@ fn handle_conn(
         );
         return;
     }
-    if used.swap(true, Ordering::SeqCst) {
+    let intent = intents.lock().ok().and_then(|mut m| m.remove(bearer));
+    let Some(intent) = intent else {
         let body = json!({"type": "error", "error": {
             "type": "invalid_request_error",
             "message": crate::chat::ADMISSION_CONSUMED,
         }});
         write_resp(s, 400, body.to_string().as_bytes());
         return;
-    }
+    };
     // Admitted: the one request. The turn runs on a worker thread so the
     // connection can answer within HEADER_GRACE — or commit to a
     // close-delimited stream and keep it alive until the turn ends.
     let (tx, rx) = mpsc::channel::<Result<Vec<u8>, String>>();
-    {
-        let intents = intents.clone();
-        let bearer = bearer.to_string();
-        std::thread::spawn(move || {
-            let _ = tx.send(run_turn(&intents, &bearer, &body, isolated));
-        });
-    }
+    std::thread::spawn(move || {
+        let _ = tx.send(run_turn(intent, &body, isolated, &session));
+    });
     match rx.recv_timeout(HEADER_GRACE) {
         Ok(Ok(sse)) => {
             let header = format!(
@@ -232,6 +231,7 @@ struct Head {
     len: usize,
     auth: String,
     isolated: bool,
+    session: String,
 }
 
 fn parse_head(head: &str) -> Head {
@@ -241,6 +241,7 @@ fn parse_head(head: &str) -> Head {
         len: 0,
         auth: String::new(),
         isolated: false,
+        session: String::new(),
     };
     for line in lines {
         let line = line.trim_end();
@@ -256,6 +257,8 @@ fn parse_head(head: &str) -> Head {
             out.auth = v.trim().to_string();
         } else if name.eq_ignore_ascii_case(ISOLATED_HEADER) {
             out.isolated = v.trim() == "1";
+        } else if name.eq_ignore_ascii_case("session-id") {
+            out.session = v.trim().to_string();
         }
     }
     out
@@ -266,19 +269,16 @@ fn parse_head(head: &str) -> Head {
 const ISOLATED_HEADER: &str = "x-gray-isolated";
 
 fn run_turn(
-    intents: &Intents,
-    bearer: &str,
+    intent: RelayIntent,
     raw: &[u8],
     isolated: bool,
+    session: &str,
 ) -> Result<Vec<u8>, String> {
-    let intent = intents
-        .lock()
-        .map(|mut m| m.remove(bearer))
-        .ok()
-        .flatten()
-        .ok_or_else(|| "relay intent expired".to_string())?;
-    let body: Value = serde_json::from_slice(raw)
+    let mut body: Value = serde_json::from_slice(raw)
         .map_err(|e| format!("relay body is not JSON ({} bytes): {e}", raw.len()))?;
+    if let Some(body) = body.as_object_mut() {
+        body.insert("host_session".to_string(), json!(session));
+    }
     // The effort rides inside the POST body's `reasoning` object —
     // `provider/chat` params have no effort field.
     let effort = body

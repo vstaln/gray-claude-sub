@@ -191,6 +191,7 @@ pub struct LiveSession {
     /// A settled 429 rides the session: keepalives skip it, real turns
     /// still try it.
     rate_limited: bool,
+    host_session: String,
     /// claude's own session id, from the stream (debug/trace only).
     sid: String,
     pid: u32,
@@ -231,11 +232,12 @@ struct Busy {
     effort: Option<String>,
     home: Option<PathBuf>,
     absorbed: Vec<Value>,
+    answering: bool,
     at: Instant,
 }
 
 /// Snapshot a checked-out session for the `busy` list.
-fn busy_entry(s: &LiveSession, absorbed: Vec<Value>) -> Busy {
+fn busy_entry(s: &LiveSession, absorbed: Vec<Value>, answering: bool) -> Busy {
     Busy {
         pid: s.pid,
         sid: s.sid.clone(),
@@ -244,6 +246,7 @@ fn busy_entry(s: &LiveSession, absorbed: Vec<Value>) -> Busy {
         effort: s.effort.clone(),
         home: s.home.clone(),
         absorbed,
+        answering,
         at: Instant::now(),
     }
 }
@@ -492,6 +495,7 @@ fn take(
     home: Option<&Path>,
 ) -> (Option<(LiveSession, usize, bool)>, &'static str) {
     let wait_deadline = (Instant::now() + KEEPALIVE_WAIT).min(deadline);
+    let forks = isolated_split(&turn.frames) > 0;
     let mut dead = Vec::new();
     let result = {
         let mut pool = locked_pool();
@@ -505,7 +509,7 @@ fn take(
                     // return it (its reply may arrive undelivered and
                     // still answer warm) instead of cold-starting and
                     // re-billing the transcript.
-                    pool.busy.push(busy_entry(&s, turn.input.clone()));
+                    pool.busy.push(busy_entry(&s, turn.input.clone(), true));
                     break (Some((s, delta_at, undelivered)), "reuse");
                 }
                 Err(reason) => reason,
@@ -516,6 +520,7 @@ fn take(
                     && b.effort.as_deref() == effort
                     && b.home.as_deref() == home
                     && could_continue(&b.absorbed, &turn.input)
+                    && !(b.answering && forks && b.absorbed.len() < turn.input.len())
             });
             let left = wait_deadline.saturating_duration_since(Instant::now());
             if !warming || SHUTDOWN.load(Ordering::Relaxed) {
@@ -580,8 +585,25 @@ pub(crate) fn take_refresh_candidate() -> Option<LiveSession> {
         )
     })?;
     let s = pool.live.remove(i);
-    pool.busy.push(busy_entry(&s, s.absorbed.clone()));
+    pool.busy.push(busy_entry(&s, s.absorbed.clone(), false));
     Some(s)
+}
+
+fn report_warm(s: &LiveSession) {
+    let superseded = locked_pool()
+        .live
+        .iter()
+        .any(|o| o.host_session == s.host_session && o.last_used > s.last_used);
+    if !s.host_session.is_empty() && !superseded {
+        println!(
+            "{}",
+            json!({
+                "id": format!("cache-warmed-{}", s.pid),
+                "method": "host/cache_warmed",
+                "params": {"session": s.host_session},
+            })
+        );
+    }
 }
 
 /// Fold a finished refresh back in: upstream contact happened either way,
@@ -590,7 +612,10 @@ pub(crate) fn take_refresh_candidate() -> Option<LiveSession> {
 pub(crate) fn finish_refresh(mut s: LiveSession, err: Option<&str>) {
     s.last_contact = Some(Instant::now());
     match err {
-        None => s.failures = 0,
+        None => {
+            s.failures = 0;
+            report_warm(&s);
+        }
         Some(e) => {
             if chat::api_error(e).is_some_and(|(c, _)| c == 429) {
                 s.rate_limited = true;
@@ -646,6 +671,16 @@ fn installed_exe(exe: &str) -> String {
     exe.strip_suffix(" (deleted)").unwrap_or(exe).to_string()
 }
 
+pub const ULTRA: &str = "ultra";
+
+const SHARE_WORK: &str = "# Ultra\n\nThe user chose Ultra: get the best result you can, and share the work out when that helps. For any task with parts that can go on independently, start subagents with `kit subagent_spawn`, giving each one a self-contained brief and its own files or its own question. When their reports arrive, check the claims that matter against the real files or output, have a separate subagent review any substantial change, and fix what it finds before you answer. Do small or strictly sequential work yourself. If `kit subagent_spawn` is not available, do all of the work yourself just as thoroughly.";
+
+fn shares_work(effort: Option<&str>) -> bool {
+    effort == Some(ULTRA)
+        && std::env::var("GRAY_SESSION_ORIGIN").as_deref() != Ok("subagent")
+        && std::env::var_os("GRAY_SUBAGENTS_ACTIVE").is_none()
+}
+
 /// Build the child argv for one live session: the old per-turn flag set
 /// minus `--max-turns` (the MCP park is the tool boundary now) and minus
 /// the `--settings`/`CLAUDE_CODE_EXTRA_BODY` staging (tools arrive via the
@@ -668,9 +703,14 @@ fn argv(
         "stream-json".into(),
         "--verbose".into(),
         "--include-partial-messages".into(),
+        "--thinking-display".into(),
+        "summarized".into(),
         "--replay-user-messages".into(),
         "--system-prompt".into(),
-        system.to_string(),
+        match shares_work(effort) {
+            true => format!("{system}\n\n{SHARE_WORK}"),
+            false => system.to_string(),
+        },
         "--setting-sources".into(),
         String::new(),
         "--strict-mcp-config".into(),
@@ -702,7 +742,7 @@ fn argv(
     }
     if let Some(e) = effort.filter(|e| *e != "off") {
         argv.push("--effort".into());
-        argv.push(e.to_string());
+        argv.push(if e == ULTRA { "max" } else { e }.to_string());
     }
     Ok(argv)
 }
@@ -937,7 +977,7 @@ impl LiveSession {
                             };
                             self.auto.insert(
                                 id.to_string(),
-                                json!({"content": [{"type": "text", "text": text}]}),
+                                json!({"content": [{"type": "text", "text": text}], "isError": chat::flag_as_error(&text)}),
                             );
                             self.answered.insert(id.to_string());
                             last_call = Some(id.to_string());
@@ -959,7 +999,7 @@ impl LiveSession {
                 "message" if item.get("role").and_then(Value::as_str) == Some("user") => {
                     let content = item.get("content").cloned().unwrap_or(Value::Null);
                     let text = chat::text_of(&content);
-                    let images = chat::images_of(&content);
+                    let mut images = chat::media_of(&content);
                     if text.is_empty()
                         && !images.is_empty()
                         && (last_call.is_some() || after_answered)
@@ -969,7 +1009,9 @@ impl LiveSession {
                         } else {
                             shown.pop_front()
                         };
-                        if let Some(id) = target.as_deref() {
+                        if let Some(id) = target.as_deref().filter(|id| !id.is_empty()) {
+                            let is_document = |b: &mut Value| b["type"] == "document";
+                            user_blocks.extend(images.extract_if(.., is_document));
                             if let Some(a) = answers.iter_mut().find(|a| a.0 == id) {
                                 a.2.extend(images);
                             } else if let Some(c) = self
@@ -1013,9 +1055,10 @@ impl LiveSession {
             } else {
                 text
             };
+            let is_error = chat::flag_as_error(&text);
             let mut content = vec![json!({"type": "text", "text": text})];
             content.extend(images.iter().map(mcp_image));
-            let result = json!({"content": content});
+            let result = json!({"content": content, "isError": is_error});
             if self.bridge.answer(&id, result.clone()) {
                 if debug_on() {
                     self.sent.push(json!({"mcp_answer": id}));
@@ -1634,6 +1677,9 @@ fn spawn_child(
         .env("DISABLE_AUTO_COMPACT", "1")
         .env("DISABLE_COMPACT", "1")
         .env("CLAUDE_CODE_TOTAL_TOKENS_REMINDER", "off")
+        // Claude otherwise drops a tool call that is silent for 30 minutes and
+        // answers it itself, after which every later call in the session fails.
+        .env("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "0")
         // A turn must never pop a browser out of a stale login.
         .env("BROWSER", "/bin/true")
         .env("DISPLAY", "")
@@ -1710,6 +1756,7 @@ fn spawn_child(
         last_contact: None,
         failures: 0,
         rate_limited: false,
+        host_session: turn.host_session.clone(),
         sid: String::new(),
         pid,
         home: home.map(Path::to_path_buf),
@@ -1744,6 +1791,7 @@ fn spawn_idle(rec: &session::Record) -> Option<LiveSession> {
         input: Vec::new(),
         names: Vec::new(),
         native_model: rec.model.clone(),
+        host_session: rec.host_session.clone(),
     };
     let point: ResumePoint = (rec.sid.clone(), rec.uuid.clone());
     let mut s = spawn_child(
@@ -1837,7 +1885,7 @@ fn spawn_conversation(
     let out = spawn_conversation_tiered(turn, tools, effort, deadline, home)?;
     locked_pool()
         .busy
-        .push(busy_entry(&out.0, turn.input.clone()));
+        .push(busy_entry(&out.0, turn.input.clone(), true));
     Ok(out)
 }
 
@@ -1859,9 +1907,11 @@ fn spawn_conversation_tiered(
         let tail = &frames[split..];
         // Lazily: synthesize writes a transcript file only when the stored
         // point is absent or the resume was refused.
+        let forked = || fork_conversation(turn, effort, home, true).map(|(at, _)| at);
         let stored = || session::lookup(prev, home);
         let synthetic = || session::synthesize(history, home);
         for at in [
+            &forked as &dyn Fn() -> Option<ResumePoint>,
             &stored as &dyn Fn() -> Option<ResumePoint>,
             &synthetic as &dyn Fn() -> Option<ResumePoint>,
         ] {
@@ -1905,6 +1955,35 @@ fn spawn_live_retried(
     }
 }
 
+fn record_calls(turn: &PreparedTurn, s: &LiveSession, lines: &[Value]) {
+    let answered = lines
+        .iter()
+        .filter(|v| v.get("type").and_then(Value::as_str) == Some("assistant"));
+    if let Some(uuid) = answered
+        .clone()
+        .next_back()
+        .and_then(|v| v["uuid"].as_str())
+    {
+        let mut convo = turn.frames.clone();
+        convo.extend(
+            answered.map(|v| json!({"type": "assistant", "message": v["message"].clone()})),
+        );
+        session::save_record(
+            chat::resume_key(turn, &turn.system, &convo),
+            &session::Record {
+                sid: s.sid.clone(),
+                uuid: uuid.to_string(),
+                home: s
+                    .home
+                    .as_ref()
+                    .map(|h| h.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                ..Default::default()
+            },
+        );
+    }
+}
+
 /// Record where this conversation now lives (the session plus the
 /// transcript uuid of its last assistant line) so a future cold start
 /// resumes instead of replaying.
@@ -1935,6 +2014,7 @@ fn record_point(turn: &PreparedTurn, s: &LiveSession, lines: &[Value]) {
                 absorbed: s.absorbed.clone(),
                 reply_call_ids: s.reply_call_ids.clone(),
                 reply_text: s.reply_text.clone(),
+                host_session: s.host_session.clone(),
                 home: s
                     .home
                     .as_ref()
@@ -1998,7 +2078,7 @@ fn replay_key(content: &Value) -> Value {
             blocks
                 .iter()
                 .map(|b| match b.get("type").and_then(Value::as_str) {
-                    Some("image") => json!({"type": "image"}),
+                    Some(kind @ ("image" | "document")) => json!({"type": kind}),
                     _ => b.clone(),
                 })
                 .collect(),
@@ -2054,7 +2134,7 @@ pub fn run_turn(
 
 /// Identity of the credential file a child would read at spawn, under the
 /// home's lock so a sibling's refresh is never read half-written.
-fn cred_stamp(home: Option<&Path>) -> Option<(u64, u64)> {
+pub(crate) fn cred_stamp(home: Option<&Path>) -> Option<(u64, u64)> {
     let path = session::claude_home(home)?.join(".credentials.json");
     let _lock = session::lock_file(&path).ok()?;
     let bytes = std::fs::read(&path).ok()?;
@@ -2102,7 +2182,7 @@ pub fn run_isolated(
     let home = home.as_deref();
     let deadline = Instant::now() + timeout;
     let split = isolated_split(&turn.frames);
-    let forked = fork_conversation(&turn, effort, home);
+    let forked = fork_conversation(&turn, effort, home, false);
     let (history, tail) = match forked {
         Some((at, tail)) => (Some(at), tail),
         None => (
@@ -2147,13 +2227,16 @@ pub fn run_isolated(
     Ok(lines)
 }
 
+const TRANSCRIPT_WAIT: Duration = Duration::from_secs(1);
+
 fn fork_conversation(
     turn: &PreparedTurn,
     effort: Option<&str>,
     home: Option<&Path>,
+    resend_results: bool,
 ) -> Option<(ResumePoint, Vec<Value>)> {
     let history = &turn.input[..turn.input.len().checked_sub(1)?];
-    let sid = {
+    let (sid, delivered) = {
         let pool = locked_pool();
         let live = pool.live.iter().map(|s| {
             (
@@ -2185,35 +2268,58 @@ fn fork_conversation(
                     && h.as_deref() == home
                     && shared > 0
                     && absorbed[..shared] == history[..shared]
-                    && history[shared..].iter().all(assistant_side)
+                    && !history[shared..]
+                        .iter()
+                        .skip_while(|item| assistant_side(item))
+                        .any(assistant_side)
             })
             .max_by_key(|(.., absorbed)| absorbed.len().min(history.len()))
-            .map(|(sid, ..)| sid.clone())?
+            .map(|(sid, .., absorbed)| {
+                let shared = absorbed.len().min(history.len());
+                let delivered = history[shared..].iter().all(assistant_side);
+                (sid.clone(), delivered && !resend_results)
+            })?
     };
     let (last, earlier) = turn.frames.split_last()?;
-    let (results, rest): (Vec<Value>, Vec<Value>) = last
-        .pointer("/message/content")
-        .and_then(Value::as_array)?
+    let content = last.pointer("/message/content").and_then(Value::as_array)?;
+    let calls: Vec<String> = content
         .iter()
-        .cloned()
-        .partition(|b| b["type"] == "tool_result");
-    let marks: Vec<String> = if results.is_empty() {
-        vec![
-            earlier
-                .last()?
-                .pointer("/message/id")?
-                .as_str()?
-                .to_string(),
-        ]
-    } else {
-        results
+        .filter(|b| b["type"] == "tool_result")
+        .filter_map(|b| b["tool_use_id"].as_str().map(str::to_string))
+        .collect();
+    let tail = |keep_results: bool| {
+        let blocks: Vec<&Value> = content
             .iter()
-            .filter_map(|r| r["tool_use_id"].as_str().map(str::to_string))
-            .collect()
+            .filter(|b| keep_results || b["type"] != "tool_result")
+            .collect();
+        vec![json!({"type": "user", "message": {"role": "user", "content": blocks}})]
     };
-    let at = session::fork_at(&sid, home, &marks)?;
-    let tail = json!({"type": "user", "message": {"role": "user", "content": rest}});
-    Some((at, vec![tail]))
+    let marks = match calls.is_empty() {
+        true => {
+            vec![
+                earlier
+                    .last()?
+                    .pointer("/message/id")?
+                    .as_str()?
+                    .to_string(),
+            ]
+        }
+        false => calls,
+    };
+    let key = match delivered {
+        true => "tool_use_id",
+        false => "id",
+    };
+    let written_by = Instant::now() + TRANSCRIPT_WAIT;
+    loop {
+        if let Some(at) = session::fork_at(&sid, home, key, &marks) {
+            return Some((at, tail(!delivered)));
+        }
+        if Instant::now() >= written_by {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Where a side request's history ends and its own tail begins: after the
@@ -2335,6 +2441,7 @@ fn run_turn_once(
     }
     if term_is_calls {
         s.absorb(&turn, &lines, applied_to);
+        record_calls(&turn, &s, &lines);
         give_back(s);
         return Ok(lines);
     }
@@ -2401,6 +2508,7 @@ fn finish_spawn(
         }
         Term::Calls => {
             s.absorb(turn, &lines, turn.input.len());
+            record_calls(turn, &s, &lines);
             give_back(s);
             Ok(lines)
         }
