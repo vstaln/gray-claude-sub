@@ -75,6 +75,8 @@ pub enum Health {
     Cooling {
         until: u64,
         reason: String,
+        #[serde(default)]
+        since: u64,
     },
     AuthFailed {
         until: u64,
@@ -151,7 +153,11 @@ impl Account {
         self.health = if auth {
             Health::AuthFailed { until, msg }
         } else {
-            Health::Cooling { until, reason: msg }
+            Health::Cooling {
+                until,
+                reason: msg,
+                since: 0,
+            }
         };
     }
 }
@@ -314,7 +320,11 @@ fn transition(h: &Health, outcome: &Outcome, now: u64, lone: bool) -> Health {
     if auth {
         Health::AuthFailed { until, msg }
     } else {
-        Health::Cooling { until, reason: msg }
+        Health::Cooling {
+            until,
+            reason: msg,
+            since: now,
+        }
     }
 }
 
@@ -331,10 +341,16 @@ const MAX_SESSION_COOL: u64 = 1800;
 /// longer than half an hour — the next attempt re-checks.
 fn heal_cooling(store: &mut Store, now: u64) {
     for a in store.accounts.iter_mut() {
-        let Health::Cooling { until, reason } = current(a, now) else {
+        let Health::Cooling {
+            until,
+            reason,
+            since,
+        } = current(a, now)
+        else {
             continue;
         };
         if let Some((limits, fetched)) = crate::usage::cached(&a.label)
+            && fetched > since
             && now.saturating_sub(fetched) < 15 * 60
             && let Some(ws) = limits.get("windows").and_then(Value::as_array)
         {
@@ -362,6 +378,7 @@ fn heal_cooling(store: &mut Store, now: u64) {
                 a.health = Health::Cooling {
                     until: r as u64,
                     reason: reason.clone(),
+                    since,
                 };
                 continue;
             }
@@ -372,6 +389,7 @@ fn heal_cooling(store: &mut Store, now: u64) {
             a.health = Health::Cooling {
                 until: now + MAX_SESSION_COOL,
                 reason: reason.clone(),
+                since,
             };
         }
     }
