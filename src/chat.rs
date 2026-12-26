@@ -136,6 +136,10 @@ pub(crate) fn media_of(blocks: &Value) -> Vec<Value> {
         .collect()
 }
 
+pub fn flag_as_error(text: &str) -> bool {
+    text.starts_with("Error: ") && text.encode_utf16().count() <= 10_000
+}
+
 /// Kind of a Responses input item: the `type` field, or "message" for the
 /// EasyInputMessage short form (role present, type absent) the host emits.
 pub(crate) fn item_kind(item: &Value) -> &str {
@@ -329,7 +333,7 @@ pub fn prepare_turn(body: &Value, model: &str) -> Result<PreparedTurn, String> {
                 } else {
                     text
                 };
-                let block = json!({"type": "tool_result", "tool_use_id": id, "content": text, "is_error": false});
+                let block = json!({"type": "tool_result", "tool_use_id": id, "content": text, "is_error": flag_as_error(&text)});
                 if let Some(last) = frames.last_mut()
                     && last.get("type").and_then(Value::as_str) == Some("user")
                     && let Some(arr) = last

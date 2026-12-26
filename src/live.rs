@@ -975,7 +975,7 @@ impl LiveSession {
                             };
                             self.auto.insert(
                                 id.to_string(),
-                                json!({"content": [{"type": "text", "text": text}]}),
+                                json!({"content": [{"type": "text", "text": text}], "isError": chat::flag_as_error(&text)}),
                             );
                             self.answered.insert(id.to_string());
                             last_call = Some(id.to_string());
@@ -1053,9 +1053,10 @@ impl LiveSession {
             } else {
                 text
             };
+            let is_error = chat::flag_as_error(&text);
             let mut content = vec![json!({"type": "text", "text": text})];
             content.extend(images.iter().map(mcp_image));
-            let result = json!({"content": content});
+            let result = json!({"content": content, "isError": is_error});
             if self.bridge.answer(&id, result.clone()) {
                 if debug_on() {
                     self.sent.push(json!({"mcp_answer": id}));
