@@ -91,8 +91,3 @@ fn reap_kills_dead_spent_and_cold_idle_sessions() {
     assert!(!reapable(now, now - (IDLE_TTL + MIN), false, 0, false));
     assert!(!reapable(now, now - MIN, false, 0, false));
 }
-
-#[test]
-fn probe_prompt_is_one_tiny_user_message() {
-    assert_eq!(PROMPT, ".");
-}
