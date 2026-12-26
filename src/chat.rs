@@ -769,6 +769,7 @@ pub fn fold_lines(
     let mut text = String::new();
     let mut calls: Vec<(String, String, String)> = Vec::new();
     let mut natives: Vec<Value> = Vec::new();
+    let mut thoughts: Vec<String> = Vec::new();
     // Usage reports ride `message.usage` on assistant events and `usage`
     // on `result`; both write the same slot so the last report in stream
     // order wins. The ordering is load-bearing: a settled turn ends on
@@ -844,11 +845,13 @@ pub fn fold_lines(
                                         push_text(&mut text, t);
                                     }
                                 }
-                                // Thinking stays inside the native carrier:
-                                // Claude surfaces no reasoning traces, so
-                                // the host must not either. The signed blocks
-                                // still round-trip for replay via `natives`.
-                                Some("thinking") => {}
+                                Some("thinking") => {
+                                    let t = b.get("thinking").and_then(Value::as_str);
+                                    let t = t.unwrap_or("").trim().to_string();
+                                    if !t.is_empty() && !thoughts.contains(&t) {
+                                        thoughts.push(t);
+                                    }
+                                }
                                 Some("tool_use") => {
                                     let id = b
                                         .get("id")
@@ -922,6 +925,13 @@ pub fn fold_lines(
     }
     // Finalize: one function_call + completed function_call_output per call,
     // reasoning carrier for the next turn, then response.completed.
+    if !thoughts.is_empty() {
+        emit(
+            &mut sse,
+            &json!({"type": "response.reasoning_summary_text.delta", "output_index": 0,
+                "item_id": "rs_native", "delta": thoughts.join("\n\n")}),
+        );
+    }
     let mut item_id = 0;
     for (id, name, args) in &calls {
         item_id += 1;
