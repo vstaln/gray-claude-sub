@@ -1959,7 +1959,11 @@ fn record_calls(turn: &PreparedTurn, s: &LiveSession, lines: &[Value]) {
     let answered = lines
         .iter()
         .filter(|v| v.get("type").and_then(Value::as_str) == Some("assistant"));
-    if let Some(uuid) = answered.clone().last().and_then(|v| v["uuid"].as_str()) {
+    if let Some(uuid) = answered
+        .clone()
+        .next_back()
+        .and_then(|v| v["uuid"].as_str())
+    {
         let mut convo = turn.frames.clone();
         convo.extend(
             answered.map(|v| json!({"type": "assistant", "message": v["message"].clone()})),
