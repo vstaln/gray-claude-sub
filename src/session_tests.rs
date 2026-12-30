@@ -204,3 +204,27 @@ fn prune_drops_native_tool_runs_and_reparents_their_children() {
     // Already clean: nothing to rewrite.
     assert_eq!(prune_lines(&clean), None);
 }
+
+#[test]
+fn records_skip_stale_files_and_read_lazily() {
+    let d = scratch("records");
+    let put = |name: &str, secs: u64| {
+        let p = d.join(name);
+        std::fs::write(&p, format!("{}\n{}\n", new_uuid(), new_uuid())).unwrap();
+        age(&p, secs);
+        p
+    };
+    put("stale", 7200);
+    let older = put("older", 600);
+    let newest = put("newest", 60);
+    let sid = |p: &Path| record_of(&std::fs::read_to_string(p).unwrap()).unwrap().sid;
+    let (older_sid, newest_sid) = (sid(&older), sid(&newest));
+    let sids = || records_in(&d, Duration::from_secs(3600)).map(|(r, _)| r.sid);
+    assert_eq!(sids().collect::<Vec<_>>(), [newest_sid.clone(), older_sid]);
+    // A record the caller has not reached yet has not been read.
+    let mut it = sids();
+    assert_eq!(it.next(), Some(newest_sid));
+    std::fs::remove_file(&older).unwrap();
+    assert_eq!(it.next(), None);
+    std::fs::remove_dir_all(&d).unwrap();
+}

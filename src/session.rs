@@ -499,30 +499,36 @@ pub fn load(key: u64) -> Option<Record> {
     record_of(&std::fs::read_to_string(resume_file(key)).ok()?)
 }
 
-/// Every stored record with its file age, freshest first. Rewarm scans
-/// these at startup; stale or unreadable files are skipped — worst case
-/// a conversation falls back to the plain cold-start tiers.
-pub fn records() -> Vec<(Record, Duration)> {
-    let dir = cache_root().join("resume");
+/// Stored records no older than `max_age`, with their file age, freshest
+/// first. Ages come from metadata and each file is read only when the
+/// iterator reaches it: records hold whole conversations, so reading all
+/// of them costs every plugin process the size of the entire store.
+/// Unreadable files are skipped — worst case a conversation falls back to
+/// the plain cold-start tiers.
+pub fn records(max_age: Duration) -> impl Iterator<Item = (Record, Duration)> {
+    records_in(&cache_root().join("resume"), max_age)
+}
+
+pub(crate) fn records_in(
+    dir: &Path,
+    max_age: Duration,
+) -> impl Iterator<Item = (Record, Duration)> + use<> {
     let now = SystemTime::now();
-    let mut out: Vec<(Record, Duration)> = Vec::new();
-    for p in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-        let Ok(text) = std::fs::read_to_string(p.path()) else {
-            continue;
-        };
-        let Some(rec) = record_of(&text) else {
-            continue;
-        };
-        let age = p
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| now.duration_since(t).ok())
-            .unwrap_or(Duration::MAX);
-        out.push((rec, age));
-    }
-    out.sort_by_key(|(_, age)| *age);
-    out
+    let mut fresh: Vec<(PathBuf, Duration)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|p| {
+            let modified = p.metadata().and_then(|m| m.modified()).ok()?;
+            // A file stamped after `now` was just written: age zero.
+            let age = now.duration_since(modified).unwrap_or_default();
+            (age <= max_age).then(|| (p.path(), age))
+        })
+        .collect();
+    fresh.sort_by_key(|(_, age)| *age);
+    fresh
+        .into_iter()
+        .filter_map(|(path, age)| Some((record_of(&std::fs::read_to_string(path).ok()?)?, age)))
 }
 
 /// Write the full pool record for `key` — resume point + continuation
