@@ -1843,16 +1843,17 @@ fn spawn_idle(rec: &session::Record) -> Option<LiveSession> {
 /// failures stay silent — the record remains a cold-start point.
 pub fn rewarm() {
     let mut warmed: Vec<LiveSession> = Vec::new();
-    for (rec, age) in session::records() {
-        if warmed.len() >= MAX_LIVE || age > crate::keepalive::WARM_WINDOW {
-            break;
-        }
+    for (rec, _) in session::records(crate::keepalive::WARM_WINDOW) {
         // A legacy two-line point carries no continuation state.
         if rec.absorbed.is_empty() {
             continue;
         }
         if let Some(s) = spawn_idle(&rec) {
             warmed.push(s);
+        }
+        // Checked before the iterator reads another record.
+        if warmed.len() >= MAX_LIVE {
+            break;
         }
     }
     if !warmed.is_empty() {

@@ -124,7 +124,11 @@ async fn main() -> anyhow::Result<()> {
     keepalive::start();
     // Re-pool sessions persisted before a restart so their upstream
     // cache entries renew instead of lapsing — best-effort, background.
-    std::thread::spawn(live::rewarm);
+    // Not in a subagent: the stored sessions belong to its parent, and each
+    // one re-pooled here is another idle `claude` process per subagent.
+    if std::env::var_os("GRAY_SUBAGENTS_ACTIVE").is_none() {
+        std::thread::spawn(live::rewarm);
+    }
     let mut lines =
         tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(tokio::io::stdin()));
     let mut stdout = std::io::stdout();
