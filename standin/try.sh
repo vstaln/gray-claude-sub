@@ -16,4 +16,6 @@ unset SIGNED_OUT
 python3 standin/gray.py $D/i idle & sleep 1
 echo "== reply ended"; time GRAY_KIT_SOCK=$D/i $B run "late"; echo "exit $?"
 echo "== args"; cat $D/args
+echo "== stop"; export STANDIN_SLEEP=1
+setsid $B run "long" & P=$!; sleep 3; pgrep -fa standin/c | head -3; kill -- -$P; sleep 2; echo "left: $(pgrep -f 'standin/c' | wc -l)"
 kill %1 %2

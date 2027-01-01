@@ -13,7 +13,7 @@ def hook(tid,name,inp):
     for l in sys.stdin:
         v=json.loads(l)
         if v["type"]=="control_response": return v["response"]["response"]
-        if v["type"]=="control_request": return {"interrupted":True}
+        if v["type"]=="control_request": return {"hookSpecificOutput":{"permissionDecision":"deny"}}
 hooked=False
 for l in sys.stdin:
     v=json.loads(l)
@@ -23,6 +23,7 @@ for l in sys.stdin:
     elif v["type"]=="user":
         out({"type":"system","subtype":"init","session_id":sid})
         job=v["message"]["content"][0]["text"]
+        if os.environ.get("STANDIN_SLEEP"): import time; time.sleep(300)
         for i,(name,inp) in enumerate([("Read",{"file_path":"/tmp/x"}),("Bash",{"command":"echo ok"}),("Bash",{"command":"rm -rf no"})]):
             tid=f"t{i}"
             out({"type":"assistant","parent_tool_use_id":None,"message":{"content":[{"type":"tool_use","id":tid,"name":name,"input":inp}]}})
