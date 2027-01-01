@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+import sys,json,os
+a=sys.argv[1:]
+if a[:2]==["auth","status"]: sys.exit(1 if os.path.exists(os.environ.get("SIGNED_OUT","/nope")) else 0)
+out=lambda v:(print(json.dumps(v),flush=True))
+sid="11111111-2222-3333-4444-555555555555"
+open(os.environ["STANDIN_LOG"],"a").write(json.dumps(a)+"\n")
+n=0; den=[]
+def hook(tid,name,inp):
+    global n; n+=1
+    if not hooked: return None
+    out({"type":"control_request","request_id":f"r{n}","request":{"subtype":"hook_callback","callback_id":"gray","input":{"tool_name":name,"tool_input":inp,"tool_use_id":tid}}})
+    for l in sys.stdin:
+        v=json.loads(l)
+        if v["type"]=="control_response": return v["response"]["response"]
+        if v["type"]=="control_request": return {"interrupted":True}
+hooked=False
+for l in sys.stdin:
+    v=json.loads(l)
+    if v["type"]=="control_request":
+        hooked=bool(v["request"].get("hooks"))
+        out({"type":"control_response","response":{"subtype":"success","request_id":v["request_id"],"response":{"commands":[{"name":"security-review","description":"Review"}],"agents":[{"name":"Explore","description":"Look"}]}}})
+    elif v["type"]=="user":
+        out({"type":"system","subtype":"init","session_id":sid})
+        job=v["message"]["content"][0]["text"]
+        for i,(name,inp) in enumerate([("Read",{"file_path":"/tmp/x"}),("Bash",{"command":"echo ok"}),("Bash",{"command":"rm -rf no"})]):
+            tid=f"t{i}"
+            out({"type":"assistant","parent_tool_use_id":None,"message":{"content":[{"type":"tool_use","id":tid,"name":name,"input":inp}]}})
+            r=None if "SKIPHOOK" in job else hook(tid,name,inp)
+            d=(r or {}).get("hookSpecificOutput",{})
+            sys.stderr.write(json.dumps(r)+"\n")
+            if d.get("permissionDecision")=="deny": den.append({"tool_name":name,"tool_use_id":tid,"tool_input":inp})
+            out({"type":"user","parent_tool_use_id":None,"message":{"content":[{"type":"tool_result","tool_use_id":tid,"is_error":d.get("permissionDecision")=="deny","content":"x"}]}})
+        out({"type":"result","subtype":"success","is_error":False,"result":"Did: "+job,"session_id":sid,"permission_denials":den})
