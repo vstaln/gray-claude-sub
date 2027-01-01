@@ -93,6 +93,21 @@ The page gives no context window for legacy models, so they get no `[1m]` route.
 
 ---
 
+## Handing a Job to the Real Claude Code
+
+Gray's agent can hand one job to the real Claude Code, from any model. It runs in the chat's folder with your own sign-in, settings, skills, plugins and connectors, shows its steps, and returns its answer:
+
+```sh
+gray claude-sub run "Review the last commit with the security-review skill"
+gray claude-sub run --edits --allow "Bash(cargo test:*)" "Fix the failing test"
+gray claude-sub run --continue JOB_ID "Now do the same for the other crate"
+gray claude-sub extras
+```
+
+Gray checks every tool call first, then Claude Code's own permission rules decide. Nothing those rules refuse is let through: it is listed at the end, so you can allow it. Stop a job like any other command. The agent sees one line about this, and only when Claude Code is installed and signed in.
+
+---
+
 ## Wire Protocol & Architecture
 
 ```
