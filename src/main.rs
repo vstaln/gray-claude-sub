@@ -18,7 +18,9 @@
 //! - `plugin/shutdown` → clean exit. Unknown methods are protocol errors
 //!   (provider sidecars must fail loudly, never hang a turn).
 
-use claude_sub::{accounts, catalog, keepalive, live, manifest, mcp, models, relay, setup, usage};
+use claude_sub::{
+    accounts, catalog, job, keepalive, live, manifest, mcp, models, relay, setup, usage,
+};
 
 use gray_plugin::{ProviderRefreshRequest, ProviderRevokeRequest, ProviderRpcError};
 use serde::{Deserialize, Serialize};
@@ -53,6 +55,7 @@ fn cli_help() -> String {
     "claude-sub — Claude Pro/Max subscription provider for gray\n\
      usage: claude-sub manifest | sidecar | tools [all|bash|+name|-name|name …]\n\
               | account [add|list|use|remove|status|strategy] …\n\
+              | run [options] \"JOB\" | extras\n\
      slash:  /claude · /claude tools … · /claude account …"
         .to_string()
 }
@@ -104,6 +107,14 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
+        Some(r) if r == "run" => {
+            let args: Vec<String> = std::env::args_os()
+                .skip(2)
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+            std::process::exit(job::run(&args));
+        }
+        Some(e) if e == "extras" => std::process::exit(job::extras()),
         Some(s) if s == "help" || s == "--help" || s == "-h" => {
             println!("{}", cli_help());
             return Ok(());
@@ -120,11 +131,6 @@ async fn main() -> anyhow::Result<()> {
         None => {}
     }
     let relays: Relays = Arc::new(Mutex::new(HashMap::new()));
-    // Re-warm live sessions before their ~1h prompt-cache entry lapses.
-    keepalive::start();
-    // Re-pool sessions persisted before a restart so their upstream
-    // cache entries renew instead of lapsing — best-effort, background.
-    std::thread::spawn(live::rewarm);
     let mut lines =
         tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(tokio::io::stdin()));
     let mut stdout = std::io::stdout();
@@ -146,6 +152,9 @@ async fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
             continue;
+        }
+        if request.method.starts_with("provider/") {
+            start_warming();
         }
         let outcome = handle(&relays, &request).await;
         let response = match outcome {
@@ -175,9 +184,21 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn start_warming() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        // Re-warm live sessions before their ~1h prompt-cache entry lapses.
+        keepalive::start();
+        // Re-pool sessions persisted before a restart so their upstream
+        // cache entries renew instead of lapsing — best-effort, background.
+        std::thread::spawn(live::rewarm);
+    });
+}
+
 async fn handle(relays: &Relays, request: &Request) -> Result<Value, ProviderRpcError> {
     let params = request.params.clone().unwrap_or_else(|| json!({}));
     match request.method.as_str() {
+        "prompt/context" => Ok(json!({"text": job::prompt_line()})),
         "plugin/manifest" => Ok(serde_json::to_value(manifest::manifest()).unwrap()),
         "provider/auth/start" => {
             ensure_provider(

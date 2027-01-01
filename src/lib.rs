@@ -4,6 +4,8 @@
 pub mod accounts;
 pub mod catalog;
 pub mod chat;
+pub mod gate;
+pub mod job;
 pub mod keepalive;
 pub mod live;
 pub mod manifest;
